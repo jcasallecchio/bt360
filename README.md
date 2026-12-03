@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/bt360_banner.jpg" alt="Blue360 — Controles y audífonos Bluetooth para Xbox 360" width="820" />
+  <img src="assets/blue360_banner.jpg" alt="Blue360 — Controles y audífonos Bluetooth para Xbox 360" width="840" />
 </p>
 
 <p align="center">
@@ -8,8 +8,16 @@
 
 <p align="center">
   <a href="https://github.com/sebastian09781/bt360/releases/latest">
-    <img src="https://img.shields.io/badge/DESCARGAR-Blue360_v3.1-1F7AE0?style=for-the-badge&logo=xbox&logoColor=white" alt="Descargar Blue360" />
+    <img src="https://img.shields.io/github/v/release/sebastian09781/bt360?label=Descargar%20Blue360&color=1F7AE0&style=for-the-badge" alt="Descargar Blue360" />
   </a>
+  <img src="https://img.shields.io/badge/Xbox%20360-RGH%20%7C%20JTAG%20%7C%20ABadAvatar-7CC21E?style=for-the-badge" alt="Xbox 360 RGH JTAG ABadAvatar" />
+  <a href="LICENSE.md">
+    <img src="https://img.shields.io/badge/Licencia-MIT%20%2F%20No%20Comercial-2B3137?style=for-the-badge" alt="Licencia" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/sebastian09781/bt360/releases/latest"><strong>⬇️ Descargar Blue360 v3.1 (ZIP listo para consola)</strong></a>
 </p>
 
 # Blue360
@@ -79,6 +87,22 @@
 
 <p align="center">
   <img src="docs/screenshots/05_opciones.png" alt="Opciones y créditos de Blue360" width="680" />
+</p>
+
+---
+
+## Carátula y arte para Aurora
+
+Incluye arte personalizado estilo Xbox 360 listo para el lanzador **Aurora** en [`assets/aurora/`](assets/aurora/):
+
+| Carátula completa (`1600×1067`) | Fondo de menú (`1280×720`) |
+| :---: | :---: |
+| ![Carátula Blue360](assets/aurora/cover_full_en.png) | ![Fondo Blue360](assets/aurora/background.png) |
+
+<p align="center">
+  <img src="assets/aurora/banner.png" alt="Banner Blue360" width="420" />
+  &nbsp;&nbsp;&nbsp;
+  <img src="assets/aurora/icon.png" alt="Ícono Blue360" width="105" />
 </p>
 
 ---
