@@ -6,6 +6,7 @@
 #include "ui_d3d9.h"
 #include "ui_sfx.h"
 #include "lang.h"
+#include "updater.h"
 #include "../src/bt360_ipc.h"
 
 /* Kernel dynamic resolver exports (xboxkrnl.lib) */
@@ -172,13 +173,44 @@ static BYTE g_prefAudio[6];          /* all zero = automatic (last used) */
 typedef struct _MGR_ANSI_STRING { USHORT Length; USHORT MaximumLength; PCHAR Buffer; } MGR_ANSI_STRING;
 LONG __stdcall ObCreateSymbolicLink(MGR_ANSI_STRING* link, MGR_ANSI_STRING* device);
 
+static VOID mount_drive(char* linkName, char* devName) {
+    MGR_ANSI_STRING l, d;
+    l.Buffer = linkName; l.Length = (USHORT)strlen(linkName); l.MaximumLength = (USHORT)(l.Length + 1u);
+    d.Buffer = devName;  d.Length = (USHORT)strlen(devName);  d.MaximumLength = (USHORT)(d.Length + 1u);
+    ObCreateSymbolicLink(&l, &d); /* already-mounted is fine */
+}
+
 static VOID mount_hdd1(VOID) {
     static char linkName[] = "\\??\\Hdd1:";
     static char devName[]  = "\\Device\\Harddisk0\\Partition1";
-    MGR_ANSI_STRING l, d;
-    l.Buffer = linkName; l.Length = (USHORT)(sizeof(linkName) - 1u); l.MaximumLength = (USHORT)sizeof(linkName);
-    d.Buffer = devName;  d.Length = (USHORT)(sizeof(devName) - 1u);  d.MaximumLength = (USHORT)sizeof(devName);
-    ObCreateSymbolicLink(&l, &d); /* already-mounted is fine */
+    mount_drive(linkName, devName);
+}
+
+/* Copies Hdd1:\bt360.log to the first USB drive so users can attach it to a GitHub issue.
+ * shortcut: only the first USB stick (Mass0), add Mass1/Mass2 if users report a second port not working. */
+static BOOL copy_log_to_usb(VOID) {
+    static char linkName[] = "\\??\\Usb0:";
+    static char devName[]  = "\\Device\\Mass0";
+    static BYTE buf[16384];
+    FILE*  in;
+    FILE*  out;
+    size_t n;
+    BOOL   ok = TRUE;
+
+    mount_drive(linkName, devName);
+    out = fopen("Usb0:\\blue360_registro.txt", "wb");
+    if (out == NULL) return FALSE;
+    in = fopen("Hdd1:\\bt360.log", "rb");
+    if (in != NULL) {
+        while ((n = fread(buf, 1, sizeof(buf), in)) > 0u) {
+            if (fwrite(buf, 1, n, out) != n) { ok = FALSE; break; }
+        }
+        fclose(in);
+    } else {
+        fputs("bt360.log no existe todavia (el plugin no ha escrito nada).\r\n", out);
+    }
+    if (fclose(out) != 0) ok = FALSE;
+    return ok;
 }
 
 static VOID settings_load(VOID) {
@@ -1392,6 +1424,65 @@ static VOID pref_audio_cycle(int dir) {
 }
 
 /* --- SCREEN 6: Opciones y sistema --- */
+/* Update dialog: shown over any screen when the background check found a newer signed release */
+static BOOL g_updDismissed = FALSE;
+static BOOL g_updAcked     = FALSE;
+
+static BOOL update_modal_active(VOID) {
+    UPD_STATE s = Upd_GetState();
+    if (s == UPD_AVAILABLE) return !g_updDismissed;
+    if (s == UPD_DOWNLOADING) return TRUE;
+    return (s == UPD_DONE || s == UPD_FAILED) && !g_updAcked;
+}
+
+static VOID update_modal_input(const XINPUT_GAMEPAD* cur, const XINPUT_GAMEPAD* prev) {
+    WORD pressed = (WORD)(cur->wButtons & (~prev->wButtons));
+    UPD_STATE s = Upd_GetState();
+    if (s == UPD_AVAILABLE) {
+        if (pressed & XINPUT_GAMEPAD_A) { Upd_StartInstall(); play_sfx(SFX_CONFIRM); }
+        else if (pressed & XINPUT_GAMEPAD_B) { g_updDismissed = TRUE; play_sfx(SFX_BACK); }
+    } else if ((s == UPD_DONE || s == UPD_FAILED) && (pressed & (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B))) {
+        g_updAcked = TRUE;
+        play_sfx(SFX_CONFIRM);
+    }
+}
+
+static VOID draw_update_modal(VOID) {
+    float mw = 620.0f, mh = 280.0f;
+    float mx = (UI_VIRTUAL_W - mw) * 0.5f;
+    float my = (UI_VIRTUAL_H - mh) * 0.5f;
+    UPD_STATE s = Upd_GetState();
+    char title[96];
+
+    Ui_FillRect(0.0f, 0.0f, UI_VIRTUAL_W, UI_VIRTUAL_H, 0xB8080A0Du);
+    Ui_FillRect(mx, my, mw, mh, T->modalBg);
+    Ui_DrawBorder(mx, my, mw, mh, 2.0f, (s == UPD_FAILED) ? XCOL_RED : XCOL_GREEN);
+
+    if (s == UPD_AVAILABLE) {
+        _snprintf_s(title, sizeof(title), _TRUNCATE, L(S_UPD_TITLE_FMT), Upd_NewVersion());
+        Ui_DrawText(UI_FONT_TITLE, mx + 28.0f, my + 24.0f, T->modalText, title);
+        Ui_DrawText(UI_FONT_BODY, mx + 28.0f, my + 66.0f, T->modalSub, Upd_Notes());
+        Ui_DrawXboxBtn(mx + 28.0f, my + mh - 56.0f, 26.0f, "A", XCOL_LIME);
+        Ui_DrawText(UI_FONT_BODY, mx + 62.0f, my + mh - 56.0f, T->modalText, L(S_UPD_UPDATE));
+        Ui_DrawXboxBtn(mx + 240.0f, my + mh - 56.0f, 26.0f, "B", XCOL_RED);
+        Ui_DrawText(UI_FONT_BODY, mx + 274.0f, my + mh - 56.0f, T->modalText, L(S_UPD_LATER));
+    } else if (s == UPD_DOWNLOADING) {
+        int pct = Upd_GetProgress();
+        _snprintf_s(title, sizeof(title), _TRUNCATE, L(S_UPD_DL_FMT), pct);
+        Ui_DrawText(UI_FONT_TITLE, mx + 28.0f, my + 24.0f, T->modalText, title);
+        Ui_DrawText(UI_FONT_BODY, mx + 28.0f, my + 66.0f, T->modalSub, L(S_UPD_DL_BODY));
+        Ui_FillRect(mx + 28.0f, my + 150.0f, mw - 56.0f, 14.0f, 0x33FFFFFFu);
+        Ui_FillRect(mx + 28.0f, my + 150.0f, (mw - 56.0f) * (float)pct / 100.0f, 14.0f, XCOL_GREEN);
+    } else {
+        BOOL ok = (s == UPD_DONE);
+        Ui_DrawText(UI_FONT_TITLE, mx + 28.0f, my + 24.0f, T->modalText, L(ok ? S_UPD_DONE_TITLE : S_UPD_FAIL_TITLE));
+        Ui_DrawText(UI_FONT_BODY, mx + 28.0f, my + 66.0f, T->modalSub, L(ok ? S_UPD_DONE_BODY : S_UPD_FAIL_BODY));
+        if (!ok) Ui_DrawText(UI_FONT_CAPTION, mx + 28.0f, my + 150.0f, T->modalSub, Upd_Error());
+        Ui_DrawXboxBtn(mx + 28.0f, my + mh - 56.0f, 26.0f, "A", XCOL_LIME);
+        Ui_DrawText(UI_FONT_BODY, mx + 62.0f, my + mh - 56.0f, T->modalText, L(S_UPD_OK));
+    }
+}
+
 static VOID draw_screen_options(VOID) {
     float ox = g_slideAnim;
     float px = PANEL_X + ox;
@@ -1430,9 +1521,11 @@ static VOID draw_screen_options(VOID) {
     draw_settings_row(px, PANEL_Y + 4.0f * ROW_H, LEFT_W, UI_ICON_PAD_XBOX,
                       L(S_OPT_SHORTCUTS), "", (g_optSel == 4));
     draw_settings_row(px, PANEL_Y + 5.0f * ROW_H, LEFT_W, UI_ICON_SETTINGS,
-                      L(S_OPT_ABOUT), "v3.1", (g_optSel == 5));
-    draw_settings_row(px, PANEL_Y + 6.0f * ROW_H, LEFT_W, UI_ICON_EXIT,
-                      L(S_OPT_QUIT), "", (g_optSel == 6));
+                      L(S_OPT_ABOUT), "v" BLUE360_VERSION, (g_optSel == 5));
+    draw_settings_row(px, PANEL_Y + 6.0f * ROW_H, LEFT_W, UI_ICON_USB,
+                      L(S_OPT_LOG), "", (g_optSel == 6));
+    draw_settings_row(px, PANEL_Y + 7.0f * ROW_H, LEFT_W, UI_ICON_EXIT,
+                      L(S_OPT_QUIT), "", (g_optSel == 7));
 
     /* Dynamic right panel matching selected option */
     if (g_optSel == 0) {
@@ -1474,6 +1567,10 @@ static VOID draw_screen_options(VOID) {
         Ui_DrawTextF(UI_FONT_CAPTION, rx, PANEL_Y + 440.0f, T->rightSub, L(S_ABOUT_ADAPTER_FMT),
                      (g_ipc.loaded && g_status.dongleReady) ? L(S_CONNECTED) : L(S_NOT_DETECTED),
                      (unsigned long)g_status.pairedCount);
+    } else if (g_optSel == 6) {
+        Ui_DrawText(UI_FONT_TITLE, rx, PANEL_Y + 34.0f, T->rightText, L(S_OPT_LOG));
+        Ui_FillRect(rx, PANEL_Y + 72.0f, rw, 1.0f, 0x44FFFFFFu);
+        Ui_DrawText(UI_FONT_BODY, rx, PANEL_Y + 90.0f, T->rightSub, L(S_OPT_LOG_DESC));
     } else {
         Ui_DrawText(UI_FONT_TITLE, rx, PANEL_Y + 34.0f, T->rightText, L(S_OPT_QUIT));
         Ui_FillRect(rx, PANEL_Y + 72.0f, rw, 1.0f, 0x44FFFFFFu);
@@ -1691,8 +1788,8 @@ static BOOL handle_input(const XINPUT_GAMEPAD* gp, const XINPUT_GAMEPAD* prev) {
 
     /* --- SCREEN_OPTIONS --- */
     if (g_screen == SCREEN_OPTIONS) {
-        if (nav & XINPUT_GAMEPAD_DPAD_UP)   { g_optSel = (g_optSel + 6) % 7; play_sfx(SFX_FOCUS); }
-        if (nav & XINPUT_GAMEPAD_DPAD_DOWN) { g_optSel = (g_optSel + 1) % 7; play_sfx(SFX_FOCUS); }
+        if (nav & XINPUT_GAMEPAD_DPAD_UP)   { g_optSel = (g_optSel + 7) % 8; play_sfx(SFX_FOCUS); }
+        if (nav & XINPUT_GAMEPAD_DPAD_DOWN) { g_optSel = (g_optSel + 1) % 8; play_sfx(SFX_FOCUS); }
 
         if (g_optSel == 0 && ((pressed & XINPUT_GAMEPAD_A) || (nav & (XINPUT_GAMEPAD_DPAD_LEFT | XINPUT_GAMEPAD_DPAD_RIGHT)))) {
             g_sfxEnabled = g_sfxEnabled ? FALSE : TRUE;
@@ -1714,6 +1811,10 @@ static BOOL handle_input(const XINPUT_GAMEPAD* gp, const XINPUT_GAMEPAD* prev) {
             settings_save();
             play_sfx(SFX_CONFIRM);
         } else if (g_optSel == 6 && (pressed & XINPUT_GAMEPAD_A)) {
+            BOOL ok = copy_log_to_usb();
+            play_sfx(ok ? SFX_CONFIRM : SFX_ERROR);
+            set_toast(ok ? L(S_T_LOG_OK) : L(S_T_LOG_FAIL));
+        } else if (g_optSel == 7 && (pressed & XINPUT_GAMEPAD_A)) {
             return FALSE;
         }
         return TRUE;
@@ -1966,6 +2067,7 @@ void __cdecl main(void) {
     resolve_ipc();
     poll_ipc_data();
     reload_edit_profile();
+    Upd_StartCheck();
 
     while (running) {
         DWORD now = GetTickCount();
@@ -2027,7 +2129,8 @@ void __cdecl main(void) {
             }
         }
 
-        running = handle_input(&curGp, &prevGp);
+        if (update_modal_active()) update_modal_input(&curGp, &prevGp);
+        else running = handle_input(&curGp, &prevGp);
         prevGp = curGp;
         g_frameNum++;
 
@@ -2043,6 +2146,7 @@ void __cdecl main(void) {
         else if (g_screen == SCREEN_REMAP)   draw_screen_remap();
         else if (g_screen == SCREEN_TESTER)  draw_screen_tester();
         else                                 draw_screen_options();
+        if (update_modal_active()) draw_update_modal();
         Ui_EndFrame();
     }
 

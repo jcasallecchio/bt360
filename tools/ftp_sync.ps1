@@ -1,6 +1,6 @@
-# Baja bt360.log, respalda el plugin de la consola y sube build\bt360.xex por FTP (Aurora).
-# Uso: .\tools\ftp_sync.ps1 [-Ip 192.168.10.17] [-NoUpload]
-param([string]$Ip = "192.168.10.17", [switch]$NoUpload)
+﻿# Baja bt360.log, respalda el plugin de la consola y sube build\bt360.xex por FTP (Aurora).
+# Uso: .\tools\ftp_sync.ps1 [-Ip 192.168.10.23] [-NoUpload]
+param([string]$Ip = "192.168.10.23", [switch]$NoUpload)
 $ErrorActionPreference = "Stop"
 $root  = Split-Path $PSScriptRoot -Parent
 $stamp = Get-Date -Format "yyyyMMdd_HHmmss"

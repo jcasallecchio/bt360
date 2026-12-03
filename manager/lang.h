@@ -197,11 +197,25 @@
     X(S_OPT_SHORTCUTS,    "Atajos con la Guía Xbox", "Xbox Guide shortcuts", "Atalhos do Guia Xbox") \
     X(S_OPT_ABOUT,        "Acerca de y créditos", "About and credits", "Sobre e créditos") \
     X(S_OPT_QUIT,         "Salir al menú principal", "Return to dashboard", "Voltar ao menu principal") \
+    X(S_OPT_LOG,          "Copiar registro de errores a USB", "Copy error log to USB", "Copiar registro de erros para USB") \
+    X(S_OPT_LOG_DESC,     "Conecta una memoria USB y pulsa A. Se guarda\ncomo blue360_registro.txt. Súbelo en\ngithub.com/sebastian09781/bt360 > Issues\ny cuenta qué pasó, para que podamos corregirlo.", "Plug in a USB drive and press A. It is saved\nas blue360_registro.txt. Upload it at\ngithub.com/sebastian09781/bt360 > Issues\nand tell us what happened so we can fix it.", "Conecte um pendrive e pressione A. Ele é salvo\ncomo blue360_registro.txt. Envie em\ngithub.com/sebastian09781/bt360 > Issues\ne conte o que aconteceu para podermos corrigir.") \
+    X(S_T_LOG_OK,         "Registro copiado a la memoria USB", "Log copied to the USB drive", "Registro copiado para o pendrive") \
+    X(S_UPD_TITLE_FMT,    "Hay una nueva versión: Blue360 v%s", "A new version is available: Blue360 v%s", "Nova versão disponível: Blue360 v%s") \
+    X(S_UPD_UPDATE,       "Actualizar", "Update", "Atualizar") \
+    X(S_UPD_LATER,        "Ahora no", "Not now", "Agora não") \
+    X(S_UPD_DL_FMT,       "Descargando actualización... %d%%", "Downloading update... %d%%", "Baixando atualização... %d%%") \
+    X(S_UPD_DL_BODY,      "No apagues la consola.", "Do not turn off the console.", "Não desligue o console.") \
+    X(S_UPD_DONE_TITLE,   "Actualización instalada", "Update installed", "Atualização instalada") \
+    X(S_UPD_DONE_BODY,    "Reinicia la consola para usar la versión nueva.", "Restart the console to use the new version.", "Reinicie o console para usar a nova versão.") \
+    X(S_UPD_FAIL_TITLE,   "No se pudo actualizar", "The update failed", "Não foi possível atualizar") \
+    X(S_UPD_FAIL_BODY,    "Revisa la conexión a internet e inténtalo de\nnuevo la próxima vez que abras Blue360.", "Check the internet connection and try again\nthe next time you open Blue360.", "Verifique a conexão com a internet e tente\nnovamente na próxima vez que abrir o Blue360.") \
+    X(S_UPD_OK,           "Aceptar", "OK", "OK") \
+    X(S_T_LOG_FAIL,       "No se encontró una memoria USB", "No USB drive found", "Nenhum pendrive encontrado") \
     X(S_OPT_SFX_DESC,     "Activa o silencia los sonidos clásicos de Xbox 360\nal moverte por este menú.\n\nNo afecta el volumen de tus audífonos.", "Turn the classic Xbox 360 sounds on or off\nwhile you move through this menu.\n\nIt does not change your headset volume.", "Ative ou desative os sons clássicos do Xbox 360\nao navegar por este menu.\n\nNão altera o volume do seu fone.") \
     X(S_OPT_LANG_DESC,    "Elige el idioma de este menú y de los avisos\nde la consola. En Automático se usa el\nidioma configurado en tu Xbox 360.", "Choose the language for this menu and the\nconsole notifications. Automatic uses the\nlanguage set on your Xbox 360.", "Escolha o idioma deste menu e dos avisos\ndo console. No Automático, é usado o\nidioma configurado no seu Xbox 360.") \
     X(S_OPT_SC_INTRO,     "Funcionan dentro de cualquier juego:", "They work inside any game:", "Funcionam em qualquer jogo:") \
     X(S_OPT_SC_BODY,      "• Palanca derecha arriba o abajo:\n  subir o bajar el volumen de los audífonos\n\n• Presionar la palanca derecha:\n  silenciar o reactivar el sonido\n\n• LB + RB + BACK (2 segundos):\n  buscar dispositivos nuevos", "• Right stick up or down:\n  turn the headset volume up or down\n\n• Press the right stick:\n  mute or unmute the sound\n\n• LB + RB + BACK (2 seconds):\n  search for new devices", "• Alavanca direita para cima ou para baixo:\n  aumentar ou diminuir o volume do fone\n\n• Pressionar a alavanca direita:\n  silenciar ou reativar o som\n\n• LB + RB + BACK (2 segundos):\n  procurar novos dispositivos") \
-    X(S_ABOUT_LINE,       "Blue360 v3.1 para Xbox 360", "Blue360 v3.1 for Xbox 360", "Blue360 v3.1 para Xbox 360") \
+    X(S_ABOUT_LINE,       "Blue360 v3.2 para Xbox 360", "Blue360 v3.2 for Xbox 360", "Blue360 v3.2 para Xbox 360") \
     X(S_ABOUT_BY,         "Basado en BT360 de Tupapa2712\n(github.com/Tupapa2712/bt360).\nVersión adaptada por\nJuan Sebastian Rodríguez Casas\n(github.com/sebastian09781).", "Based on BT360 by Tupapa2712\n(github.com/Tupapa2712/bt360).\nAdapted version by\nJuan Sebastian Rodríguez Casas\n(github.com/sebastian09781).", "Baseado no BT360 de Tupapa2712\n(github.com/Tupapa2712/bt360).\nVersão adaptada por\nJuan Sebastian Rodríguez Casas\n(github.com/sebastian09781).") \
     X(S_QR_HINT,          "Escanea el código QR para ver\nel proyecto en GitHub.", "Scan the QR code to see the\nproject on GitHub.", "Escaneie o código QR para ver\no projeto no GitHub.") \
     X(S_ABOUT_ADAPTER_FMT,"Adaptador: %s  •  Guardados: %lu", "Adapter: %s  •  Saved: %lu", "Adaptador: %s  •  Salvos: %lu") \

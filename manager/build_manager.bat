@@ -20,8 +20,13 @@ if errorlevel 1 exit /b 1
 cl.exe %MGR_CFLAGS% /c /Fobuild\obj\manager\main.obj manager\main.c
 if errorlevel 1 exit /b 1
 
+if not exist build\obj\bearssl.lib call manager\build_bearssl.bat
+if not exist build\obj\bearssl.lib exit /b 1
+cl.exe %MGR_CFLAGS% /Ithird_party\bearssl\inc /c /Fobuild\obj\manager\updater.obj manager\updater.c
+if errorlevel 1 exit /b 1
+
 echo [BT360_MANAGER] Linking build\bt360_manager.xex...
-link.exe /nologo /OUT:build\bt360_manager.xex /XEXCONFIG:manager\xex.xml /SUBSYSTEM:XBOX /NODEFAULTLIB:xapilibd.lib /NODEFAULTLIB:libcmtd.lib /NODEFAULTLIB:d3d9d.lib /NODEFAULTLIB:d3dx9d.lib build\obj\manager\ui_d3d9.obj build\obj\manager\ui_sfx.obj build\obj\manager\main.obj d3d9.lib d3dx9.lib xgraphics.lib xaudio2.lib xmcore.lib xapilib.lib libcmt.lib xboxkrnl.lib
+link.exe /nologo /OUT:build\bt360_manager.xex /XEXCONFIG:manager\xex.xml /SUBSYSTEM:XBOX /NODEFAULTLIB:xapilibd.lib /NODEFAULTLIB:libcmtd.lib /NODEFAULTLIB:d3d9d.lib /NODEFAULTLIB:d3dx9d.lib build\obj\manager\ui_d3d9.obj build\obj\manager\ui_sfx.obj build\obj\manager\main.obj build\obj\manager\updater.obj build\obj\bearssl.lib xnet.lib d3d9.lib d3dx9.lib xgraphics.lib xaudio2.lib xmcore.lib xapilib.lib libcmt.lib xboxkrnl.lib
 if errorlevel 1 exit /b 1
 
 echo [BT360_MANAGER] Verifying XEX header...
