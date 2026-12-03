@@ -39,6 +39,7 @@
 #define BT_IPC_CMD_QUEUE_CAP        8u
 #define BT_FAIL_COOLDOWN_MAX        16u
 #define BT_FAIL_COOLDOWN_MS         60000u
+#define BT_BLE_PAD_INTERVAL         0x000Cu /* 12 x 1.25 ms = 15 ms */
 
 typedef struct _BT_FAILED_DEV {
     BOOL    inUse;
@@ -1793,6 +1794,15 @@ static void hci_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* p
         }
 
         case HCI_EVENT_LE_META: {
+            if (hci_event_le_meta_get_subevent_code(packet) == HCI_SUBEVENT_LE_CONNECTION_UPDATE_COMPLETE) {
+                hci_con_handle_t h  = hci_subevent_le_connection_update_complete_get_connection_handle(packet);
+                uint16_t         iv = hci_subevent_le_connection_update_complete_get_conn_interval(packet);
+                BtLog_Printf("BLE: Intervalo de conexion handle=0x%04X -> %u x1.25ms", (unsigned)h, (unsigned)iv);
+                if (iv < BT_BLE_PAD_INTERVAL) {
+                    /* the pad asked for a faster link: take it back to 15 ms so audio keeps its airtime */
+                    gap_update_connection_parameters(h, BT_BLE_PAD_INTERVAL, BT_BLE_PAD_INTERVAL, 0u, 0x012Cu);
+                }
+            }
             if (hci_event_le_meta_get_subevent_code(packet) == HCI_SUBEVENT_LE_CONNECTION_COMPLETE) {
                 uint8_t status = hci_subevent_le_connection_complete_get_status(packet);
                 bd_addr_t addr;
@@ -1803,7 +1813,8 @@ static void hci_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* p
                 pad = find_pad_by_addr(addr);
                 if (status == ERROR_CODE_SUCCESS && pad != NULL) {
                     pad->conHandle = handle;
-                    BtLog_Printf("BLE: Conectado handle=0x%04X, iniciando SM pairing...", (unsigned)handle);
+                    BtLog_Printf("BLE: Conectado handle=0x%04X intervalo=%u x1.25ms, iniciando SM pairing...", (unsigned)handle,
+                                 (unsigned)hci_subevent_le_connection_complete_get_conn_interval(packet));
                     sm_request_pairing(handle);
                 } else if (pad != NULL) {
                     BtLog_Printf("BLE: Conexion fallo status=0x%02X", (unsigned)status);
@@ -1898,7 +1909,9 @@ static VOID start_btstack_once(VOID) {
         gap_set_page_scan_type(PAGE_SCAN_MODE_INTERLACED);
         gap_set_page_scan_activity(0x0200u, 0x0012u);    /* 320ms/11.25ms Interlaced (fast wake, 3.5% airtime) */
         gap_set_link_supervision_timeout(0x0C80u);       /* 2.0 s Classic drop detection */
-        gap_set_connection_parameters(0x0060u, 0x0030u, 0x0008u, 0x000Cu, 0u, 0x012Cu, 0u, 0u); /* BLE 10-15ms, latency=0, timeout=3000ms! */
+        /* BLE pads at a fixed 15 ms (one 60 Hz frame is 16.7 ms): faster intervals took airtime
+         * from A2DP on the shared CSR radio and halved the audio packet rate (cuts). */
+        gap_set_connection_parameters(0x0060u, 0x0030u, BT_BLE_PAD_INTERVAL, BT_BLE_PAD_INTERVAL, 0u, 0x012Cu, 0u, 0u);
         gap_set_local_name("Blue360");
         gap_set_class_of_device(0x200508u);
         gap_set_bondable_mode(1);
