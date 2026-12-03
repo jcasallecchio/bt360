@@ -24,3 +24,9 @@ refs/
 *.suo
 Thumbs.db
 .DS_Store
+
+# Python bytecode
+tools/__pycache__/
+
+# Local reference material (not redistributable)
+tools/assets_360/

@@ -19,6 +19,7 @@ VOID BtAudio_TickPassive(VOID);
 /* Connect/disconnect A2DP audio sink (called from BTstack worker thread!) */
 BOOL BtAudio_Connect(const uint8_t bdAddr[6], const char* optionalName);
 BOOL BtAudio_Disconnect(VOID);
+VOID BtAudio_CancelPendingForAddr(const uint8_t bdAddr[6]);
 
 /* Volume (0..100), Mute, System MEC capture toggle, and 440 Hz 2s test tone */
 DWORD BtAudio_GetVolume(VOID);
@@ -26,6 +27,7 @@ BOOL  BtAudio_SetVolume(DWORD volume0to100);
 BOOL  BtAudio_SetMute(BOOL mute);
 BOOL  BtAudio_SetCaptureEnabled(BOOL enable);
 BOOL  BtAudio_PlayTestTone(VOID);
+VOID  BtAudio_NotifyVolume(DWORD volume0to100, BOOL muted);
 
 /* Snapshot current A2DP audio status for IPC */
 VOID  BtAudio_GetStatus(BT360_IPC_AUDIO_STATUS* outStatus);

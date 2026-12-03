@@ -229,6 +229,18 @@ VOID     KfReleaseSpinLock(PULONG SpinLock, KIRQL NewIrql);
 VOID     KeInitializeDpc(PKDPC_K Dpc, PKDEFERRED_ROUTINE_K DeferredRoutine, PVOID DeferredContext);
 BOOLEAN  KeInsertQueueDpc(PKDPC_K Dpc, PVOID SystemArgument1, PVOID SystemArgument2);
 BOOLEAN  KeRemoveQueueDpc(PKDPC_K Dpc);
+VOID     KeInitializeEvent(PVOID Event, ULONG Type, BOOLEAN State);
+LONG     KeSetEvent(PVOID Event, LONG Increment, BOOLEAN Wait);
+NTSTATUS KeWaitForSingleObject(
+    PVOID            Object,
+    ULONG            WaitReason,
+    ULONG            WaitMode,
+    BOOLEAN          Alertable,
+    PLARGE_INTEGER_K Timeout
+);
+
+/* Signal core-2 BT worker thread immediately (safe from DISPATCH_LEVEL and PASSIVE_LEVEL) */
+VOID     BtWorker_Wake(VOID);
 
 NTSTATUS NtCreateFile(
     PHANDLE            FileHandle,
@@ -267,6 +279,7 @@ NTSTATUS NtWriteFile(
 NTSTATUS NtClose(HANDLE Handle);
 
 NTSTATUS KeDelayExecutionThread(ULONG WaitMode, BOOLEAN Alertable, PLARGE_INTEGER_K Interval);
+BYTE     KeGetCurrentProcessType(VOID);
 
 typedef VOID (*PTHREAD_START_FN_K)(PVOID StartContext);
 typedef VOID (*PAPI_THREAD_STARTUP_FN_K)(PTHREAD_START_FN_K StartRoutine, PVOID StartContext);

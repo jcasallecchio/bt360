@@ -64,6 +64,17 @@
 #define BT360_AUDIO_STATE_CONNECTED  2u
 #define BT360_AUDIO_STATE_STREAMING  3u
 
+/* Audio status flags (packed inside BT360_IPC_AUDIO_STATUS.audioFlags) */
+#define BT360_AFLAG_AVRCP_CONN       0x01u
+#define BT360_AFLAG_AVRCP_ABSVOL     0x02u
+#define BT360_AFLAG_COEX_MODE        0x04u
+#define BT360_AFLAG_SWITCHING        0x08u
+
+/* Battery info byte encoding (BT360_IPC_PORT_INFO.batteryInfo / BT360_IPC_DEVICE.reserved[0]):
+ * 0xFF = unknown; otherwise bits 0..6 = percentage (0..100), bit 7 (0x80) = charging */
+#define BT360_BATT_UNKNOWN           0xFFu
+#define BT360_BATT_CHARGING_BIT      0x80u
+
 #pragma pack(push, 1)
 typedef struct _BT360_IPC_STATUS {
     uint32_t abiVersion;       /* BT360_IPC_ABI_VERSION */
@@ -102,7 +113,7 @@ typedef struct _BT360_IPC_PORT_INFO {
     uint8_t  userIndex;        /* XInput player 0..3 */
     uint8_t  deviceId[6];      /* BD_ADDR (BT) or {0xFE,0xED,vidHi,vidLo,pidHi,pidLo} (USB) */
     uint8_t  hasCustomRemap;   /* 1 if non-default remap profile exists */
-    uint8_t  reserved;
+    uint8_t  batteryInfo;      /* BT360_BATT_UNKNOWN or (pct 0..100 | BT360_BATT_CHARGING_BIT) */
     char     name[BT360_IPC_NAME_LEN];
 } BT360_IPC_PORT_INFO;
 
@@ -123,8 +134,8 @@ typedef struct _BT360_IPC_AUDIO_STATUS {
     uint8_t  captureEnabled;   /* 0 or 1 (user toggle) */
     uint8_t  captureActive;    /* 1 if kernel MEC hook registered and capturing */
     uint8_t  testToneActive;   /* 1 if 440 Hz test tone playing */
-    uint8_t  bitpool;          /* Current negotiated SBC bitpool (32..38) */
-    uint8_t  reserved;
+    uint8_t  bitpool;          /* Current negotiated SBC bitpool (32..53) */
+    uint8_t  audioFlags;       /* BT360_AFLAG_* */
     uint8_t  bdAddr[6];
     uint16_t sampleRate;       /* e.g. 48000 or 44100 */
     uint32_t framesSent;       /* SBC media packets sent */

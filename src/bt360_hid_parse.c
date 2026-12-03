@@ -37,6 +37,22 @@ static SHORT u16_to_s16_axis(uint16_t v, BOOL invert) {
     return (SHORT)s;
 }
 
+/* Smooth rescaled anti-drift deadzone (zeroes minor resting offset without losing precision) */
+static SHORT apply_stick_deadzone(SHORT v, int32_t dz) {
+    int32_t x = (int32_t)v;
+    if (x > -dz && x < dz) {
+        return 0;
+    }
+    if (x > 0) {
+        x = ((x - dz) * 32767) / (32767 - dz);
+        if (x > 32767) x = 32767;
+    } else {
+        x = ((x + dz) * 32767) / (32767 - dz);
+        if (x < -32768) x = -32768;
+    }
+    return (SHORT)x;
+}
+
 static SHORT switch_12bit_to_s16(uint16_t raw, BOOL invert) {
     int32_t s;
     if (raw < 600u)  raw = 600u;
@@ -94,14 +110,16 @@ BT360_PAD_TYPE BtHid_DetectPadType(const char* name, uint16_t vid, uint16_t pid,
     }
 
     if (name != NULL) {
+        if (str_contains_ci(name, "Xbox"))                  return BT_PAD_XBOX_BLE;
         if (str_contains_ci(name, "DualSense"))             return BT_PAD_DUALSENSE;
-        if (str_contains_ci(name, "Wireless Controller"))   return BT_PAD_DS4;
+        if (str_contains_ci(name, "Wireless Controller"))   return isBle ? BT_PAD_XBOX_BLE : BT_PAD_DS4;
         if (str_contains_ci(name, "Pro Controller"))        return BT_PAD_SWITCH_PRO;
         if (str_contains_ci(name, "PLAYSTATION(R)3"))       return BT_PAD_DS3;
-        if (str_contains_ci(name, "Xbox Wireless"))         return BT_PAD_XBOX_BLE;
     }
 
-    (void)isBle;
+    if (isBle) {
+        return BT_PAD_XBOX_BLE;
+    }
     return BT_PAD_GENERIC_HID;
 }
 
@@ -326,10 +344,10 @@ static BOOL parse_xbox_ble(const uint8_t* r, uint16_t len, XINPUT_GAMEPAD* gp, B
     lt = (uint16_t)((uint16_t)p[8] | ((uint16_t)(p[9] & 0x03u) << 8));
     rt = (uint16_t)((uint16_t)p[10] | ((uint16_t)(p[11] & 0x03u) << 8));
 
-    gp->sThumbLX      = u16_to_s16_axis(lx, FALSE);
-    gp->sThumbLY      = u16_to_s16_axis(ly, TRUE);
-    gp->sThumbRX      = u16_to_s16_axis(rx, FALSE);
-    gp->sThumbRY      = u16_to_s16_axis(ry, TRUE);
+    gp->sThumbLX      = apply_stick_deadzone(u16_to_s16_axis(lx, FALSE), 2300);
+    gp->sThumbLY      = apply_stick_deadzone(u16_to_s16_axis(ly, TRUE),  2300);
+    gp->sThumbRX      = apply_stick_deadzone(u16_to_s16_axis(rx, FALSE), 2300);
+    gp->sThumbRY      = apply_stick_deadzone(u16_to_s16_axis(ry, TRUE),  2300);
     gp->bLeftTrigger  = (BYTE)(lt >> 2);
     gp->bRightTrigger = (BYTE)(rt >> 2);
 
@@ -452,7 +470,7 @@ static BOOL parse_generic_hid(const uint8_t* r, uint16_t len, const uint8_t* des
                 scaled = (int32_t)(((int64_t)(value - logMin) * 65535LL) / (int64_t)(logMax - logMin)) - 32768;
             }
             if (scaled > 32767)  scaled = 32767;
-            if (scaled < -32768) scaled = -32768;
+            if (scaled < -32767) scaled = -32767;
 
             switch (usage) {
                 case 0x30u: gp->sThumbLX = (SHORT)scaled; break;
@@ -467,6 +485,20 @@ static BOOL parse_generic_hid(const uint8_t* r, uint16_t len, const uint8_t* des
                     }
                     break;
                 default: break;
+            }
+        } else if (usagePage == 0x02u) { /* Simulation Controls (8BitDo / modern D-Input triggers) */
+            int32_t logMin = parser.usage_iterator.global_logical_minimum;
+            int32_t logMax = parser.usage_iterator.global_logical_maximum;
+            BYTE    trig   = 0;
+            if (logMax > logMin) {
+                if (value < logMin) value = logMin;
+                if (value > logMax) value = logMax;
+                trig = (BYTE)(((int64_t)(value - logMin) * 255LL) / (int64_t)(logMax - logMin));
+            }
+            if (usage == 0xC5u) {
+                gp->bLeftTrigger = trig;  /* Brake -> LT */
+            } else if (usage == 0xC4u) {
+                gp->bRightTrigger = trig; /* Accelerator -> RT */
             }
         } else if (usagePage == 0x09u && value != 0) { /* Buttons (standard Android/8BitDo D-Input order) */
             switch (usage) {
@@ -517,20 +549,105 @@ BOOL BtHid_ParseReport(
     }
 }
 
-uint16_t BtHid_BuildDs4Rumble(uint8_t* outBuf, uint16_t cap, uint8_t left, uint8_t right) {
+uint8_t BtHid_ExtractBattery(BT360_PAD_TYPE padType, const uint8_t* report, uint16_t reportLen) {
+    if (report == NULL || reportLen == 0u) {
+        return 0xFFu;
+    }
+
+    switch (padType) {
+        case BT_PAD_DS4: {
+            uint8_t st;
+            uint8_t raw;
+            uint8_t pct;
+            BOOL    chg;
+            if (report[0] == 0x11u && reportLen > 32u) {
+                st = report[32];
+            } else if (report[0] == 0x01u && reportLen > 30u) {
+                st = report[30];
+            } else {
+                return 0xFFu;
+            }
+            chg = ((st & 0x10u) != 0u) ? TRUE : FALSE;
+            raw = (uint8_t)(st & 0x0Fu);
+            pct = (uint8_t)(chg ? (raw <= 10u ? raw * 10u : 100u)
+                                : (raw < 10u ? raw * 10u + 5u : 100u));
+            if (pct > 100u) pct = 100u;
+            return (uint8_t)(pct | (chg ? 0x80u : 0u));
+        }
+
+        case BT_PAD_DUALSENSE: {
+            uint8_t st;
+            uint8_t raw;
+            uint8_t chgState;
+            uint8_t pct;
+            if (report[0] == 0x31u && reportLen > 54u) {
+                st = report[54];
+            } else if (report[0] == 0x01u && reportLen > 53u) {
+                st = report[53];
+            } else {
+                return 0xFFu;
+            }
+            raw      = (uint8_t)(st & 0x0Fu);
+            chgState = (uint8_t)((st >> 4) & 0x0Fu);
+            pct      = (uint8_t)(raw < 10u ? raw * 10u + 5u : 100u);
+            if (chgState == 0x02u) pct = 100u;
+            if (pct > 100u) pct = 100u;
+            return (uint8_t)(pct | ((chgState == 0x01u || chgState == 0x02u) ? 0x80u : 0u));
+        }
+
+        case BT_PAD_SWITCH_PRO: {
+            static const uint8_t swPct[5] = { 0u, 10u, 35u, 65u, 100u };
+            uint8_t pwr;
+            uint8_t lvl;
+            BOOL    chg;
+            if (report[0] != 0x30u || reportLen <= 2u) {
+                return 0xFFu;
+            }
+            pwr = report[2];
+            chg = (((pwr >> 4) & 0x01u) != 0u) ? TRUE : FALSE;
+            lvl = (uint8_t)((pwr >> 5) & 0x07u);
+            if (lvl > 4u) lvl = 4u;
+            return (uint8_t)(swPct[lvl] | (chg ? 0x80u : 0u));
+        }
+
+        case BT_PAD_DS3: {
+            static const uint8_t ds3Pct[6] = { 0u, 5u, 25u, 50u, 75u, 100u };
+            uint8_t b;
+            if (report[0] != 0x01u || reportLen <= 30u) {
+                return 0xFFu;
+            }
+            b = report[30];
+            if (b == 0xEEu || b == 0xEFu) return (uint8_t)(100u | 0x80u);
+            if (b <= 5u) return ds3Pct[b];
+            return 0xFFu;
+        }
+
+        default:
+            return 0xFFu;
+    }
+}
+
+uint16_t BtHid_BuildDs4Rumble(uint8_t* outBuf, uint16_t cap, uint8_t playerIndex, uint8_t left, uint8_t right) {
+    static const uint8_t playerRgb[4][3] = {
+        { 0x00u, 0x38u, 0x0Au }, /* P1: Xbox Green */
+        { 0x00u, 0x1Eu, 0x48u }, /* P2: Xbox Blue  */
+        { 0x48u, 0x08u, 0x08u }, /* P3: Red        */
+        { 0x48u, 0x30u, 0x00u }  /* P4: Amber/Gold */
+    };
+    uint8_t  idx = (playerIndex < 4u) ? playerIndex : 0u;
     uint32_t crc;
     if (outBuf == NULL || cap < 78u) {
         return 0;
     }
     memset(outBuf, 0, 78u);
     outBuf[0] = 0x11u; /* BT Report ID */
-    outBuf[1] = 0xC0u; /* Poll rate + HID */
+    outBuf[1] = 0xC8u; /* 8ms (125 Hz) poll rate + HID — avoids flooding CSR8510 ACL buffers! */
     outBuf[3] = 0x03u; /* Enable rumble + lightbar */
     outBuf[6] = right; /* Weak/right motor */
     outBuf[7] = left;  /* Strong/left motor */
-    outBuf[8] = 0x00u; /* Lightbar R */
-    outBuf[9] = 0x30u; /* Lightbar G (Xbox green!) */
-    outBuf[10]= 0x08u; /* Lightbar B */
+    outBuf[8] = playerRgb[idx][0];
+    outBuf[9] = playerRgb[idx][1];
+    outBuf[10]= playerRgb[idx][2];
     crc = bt_crc32_seed(0xA2u, outBuf, 74u);
     outBuf[74] = (uint8_t)(crc & 0xFFu);
     outBuf[75] = (uint8_t)((crc >> 8) & 0xFFu);
@@ -554,7 +671,15 @@ uint16_t BtHid_BuildDs4UsbRumble(uint8_t* outBuf, uint16_t cap, uint8_t left, ui
     return 32u;
 }
 
-uint16_t BtHid_BuildDualSenseRumble(uint8_t* outBuf, uint16_t cap, uint8_t left, uint8_t right) {
+uint16_t BtHid_BuildDualSenseRumble(uint8_t* outBuf, uint16_t cap, uint8_t playerIndex, uint8_t left, uint8_t right) {
+    static const uint8_t playerRgb[4][3] = {
+        { 0x00u, 0x40u, 0x10u }, /* P1: Xbox Green */
+        { 0x00u, 0x22u, 0x50u }, /* P2: Xbox Blue  */
+        { 0x50u, 0x0Au, 0x0Au }, /* P3: Red        */
+        { 0x50u, 0x36u, 0x00u }  /* P4: Amber/Gold */
+    };
+    static const uint8_t playerLed[4] = { 0x04u, 0x0Au, 0x15u, 0x1Bu };
+    uint8_t  idx = (playerIndex < 4u) ? playerIndex : 0u;
     uint32_t crc;
     if (outBuf == NULL || cap < 78u) {
         return 0;
@@ -563,12 +688,13 @@ uint16_t BtHid_BuildDualSenseRumble(uint8_t* outBuf, uint16_t cap, uint8_t left,
     outBuf[0] = 0x31u; /* DualSense BT Output Report */
     outBuf[1] = 0x02u; /* BT tag */
     outBuf[2] = 0x03u; /* Valid flag 0: rumble emulation */
-    outBuf[3] = 0x04u; /* Valid flag 1: lightbar */
+    outBuf[3] = 0x14u; /* Valid flag 1: lightbar (0x04) + player LEDs (0x10) */
     outBuf[4] = right; /* Right motor */
     outBuf[5] = left;  /* Left motor */
-    outBuf[46]= 0x00u; /* Lightbar R */
-    outBuf[47]= 0x40u; /* Lightbar G */
-    outBuf[48]= 0x10u; /* Lightbar B */
+    outBuf[45]= playerLed[idx];
+    outBuf[46]= playerRgb[idx][0];
+    outBuf[47]= playerRgb[idx][1];
+    outBuf[48]= playerRgb[idx][2];
     crc = bt_crc32_seed(0xA2u, outBuf, 74u);
     outBuf[74] = (uint8_t)(crc & 0xFFu);
     outBuf[75] = (uint8_t)((crc >> 8) & 0xFFu);

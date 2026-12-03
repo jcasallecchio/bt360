@@ -2,37 +2,49 @@
 #include "bt360_host.h"
 #include "bt360_log.h"
 #include "bt360_xinput.h"
+#include "bt360_lang.h"
 #include "krnl_usbd.h"
 #include "hci.h"
 
 #include "btstack_config.h"
 #include "btstack_event.h"
 #include "btstack_util.h"
+#include "classic/sdp_client.h"
 #include "classic/sdp_server.h"
 #include "classic/avdtp.h"
 #include "classic/a2dp_source.h"
+#include "classic/avrcp.h"
+#include "classic/avrcp_controller.h"
+#include "classic/avrcp_target.h"
 #include "classic/btstack_sbc.h"
 #include <string.h>
 
 /*
- * BT360 Bluetooth Audio A2DP Source + SBC + Xbox 360 Kernel MEC PCM Capture
+ * BT360 Bluetooth Audio A2DP Source + AVRCP Absolute Volume + SBC + Xbox 360 Kernel MEC PCM Capture
  * - 100% static memory (ZERO malloc/free)
  * - ZERO CRT in kernel MEC audio callback!
- * - Bitpool clamped to 32..38 and A2DP media payload <= 512 bytes so CSR8510
- *   (ACL 640 B x 4) never starves simultaneous Bluetooth gamepads.
+ * - Dynamic SBC bitpool: up to 51 (~319 kbps) when audio-only, 38 (~267 kbps) when BT gamepads active
+ *   so CSR8510 (ACL 640 B x 4) never starves simultaneous Bluetooth gamepads.
+ * - AVRCP Controller + Target syncs volume both ways (headphone buttons <-> Xbox hotkeys).
+ * - Persists volume & mute state to /Hdd1/bt360_vol.bin.
  * - Verified Xbox 360 kernel MEC exports (xboxkrnl.exe 2.0.17559.0):
  *     Ord 800: XAudioRegisterRenderDriverMECClient(pDesc, phClient)
  *     Ord 801: XAudioUnregisterRenderDriverMECClient(hClient)
  *     Ord 802: XAudioCaptureRenderDriverFrame(hClient, pBuffer) -> 1536 float32 (6ch planar x 256 @ 48kHz)
  */
 
-#define BT_AUDIO_MIN_BITPOOL       32u
-#define BT_AUDIO_MAX_BITPOOL       38u /* 48kHz Joint Stereo = 89 B/frame (~267 kbps) -> 7 frames = 624 B exact! */
-#define BT_AUDIO_MAX_RTP_PAYLOAD   624u /* Exact L2CAP MTU (636) - RTP (12) = 624 B -> 7x89+1 = 624 B (18.67 ms)! */
+#define BT_AUDIO_MIN_BITPOOL        32u
+#define BT_AUDIO_MAX_BITPOOL_COEX   38u /* 48kHz Joint Stereo = 89 B/frame (~267 kbps) -> 7 frames = 624 B (53.6 pkt/s) */
+#define BT_AUDIO_MAX_BITPOOL_SOLO   53u /* 48kHz Joint Stereo = 119 B/frame (~357 kbps, A2DP spec max, 5 frames = 596 B) */
+#define BT_AUDIO_CAP_MAX_BITPOOL    53u /* Advertise full SBC spec range for Apple H1 (Beats/AirPods) & Buds */
+#define BT_AUDIO_VOL_PATH           "\\Device\\Harddisk0\\Partition1\\bt360_vol.bin"
+#define BT_AUDIO_VOL_MAGIC          0x564F4C33u /* "VOL3" */
+#define BT_AUDIO_MAX_RTP_PAYLOAD   663u /* Full 2-DH5 L2CAP MTU (675) - RTP (12) = 663 B (auto-clamps to 624 on REV_2520) */
 #define BT_AUDIO_PCM_RING_FRAMES   4096u /* Power of 2: ~85.3 ms stereo ring buffer at 48 kHz */
 #define BT_AUDIO_PCM_RING_MASK     (BT_AUDIO_PCM_RING_FRAMES - 1u)
-#define BT_AUDIO_PREBUFFER_FRAMES  1024u /* ~21.3 ms ultra-low-latency cushion before draining */
-#define BT_AUDIO_TRIM_THRESHOLD    2560u /* ~53.3 ms drop-oldest ceiling (never accumulates progressive lag!) */
+#define BT_AUDIO_PREBUFFER_FRAMES  1024u /* ~21.3 ms low-latency cushion before draining */
+#define BT_AUDIO_TRIM_THRESHOLD    3328u /* ~69.3 ms ceiling before gentle latency trim */
+#define BT_AUDIO_TRIM_TARGET       1536u /* ~32.0 ms gentle trim target (avoids violent 40ms jumps!) */
 #define BT_AUDIO_MEC_CHANNELS      6u
 #define BT_AUDIO_MEC_SAMPLES       256u
 #define BT_AUDIO_MEC_FLOATS        (BT_AUDIO_MEC_CHANNELS * BT_AUDIO_MEC_SAMPLES) /* 1536 */
@@ -48,13 +60,19 @@ typedef NTSTATUS (*FN_MEC_REGISTER)(const XAUDIO_MEC_CLIENT_DESC* pDesc, PHANDLE
 typedef NTSTATUS (*FN_MEC_UNREGISTER)(HANDLE hClient);
 typedef NTSTATUS (*FN_MEC_CAPTURE)(HANDLE hClient, PVOID pBuffer);
 
-/* Static SDP record & A2DP codec capabilities (48 kHz + 44.1 kHz, Joint Stereo/Stereo, 16 blocks, 8 subbands, bitpool 2..38) */
+/* Static SDP records & full-spec A2DP SBC capabilities (maximizes compatibility with Apple H1 Beats/AirPods & Samsung Buds) */
 static uint8_t g_a2dpSdpRecord[160];
+static uint8_t g_avrcpCtrlSdpRecord[160];
+static uint8_t g_avrcpTargetSdpRecord[160];
 static const uint8_t g_sbcCapabilities[4] = {
-    (uint8_t)((AVDTP_SBC_48000 << 4) | (AVDTP_SBC_44100 << 4) | AVDTP_SBC_JOINT_STEREO | AVDTP_SBC_STEREO),
-    (uint8_t)((AVDTP_SBC_BLOCK_LENGTH_16 << 4) | (AVDTP_SBC_SUBBANDS_8 << 2) | AVDTP_SBC_ALLOCATION_METHOD_LOUDNESS),
+    (uint8_t)((AVDTP_SBC_48000 << 4) | (AVDTP_SBC_44100 << 4) |
+              AVDTP_SBC_JOINT_STEREO | AVDTP_SBC_STEREO | AVDTP_SBC_DUAL_CHANNEL | AVDTP_SBC_MONO),
+    (uint8_t)((AVDTP_SBC_BLOCK_LENGTH_16 << 4) | (AVDTP_SBC_BLOCK_LENGTH_12 << 4) |
+              (AVDTP_SBC_BLOCK_LENGTH_8 << 4)  | (AVDTP_SBC_BLOCK_LENGTH_4 << 4)  |
+              (AVDTP_SBC_SUBBANDS_8 << 2)      | (AVDTP_SBC_SUBBANDS_4 << 2)      |
+              AVDTP_SBC_ALLOCATION_METHOD_LOUDNESS | AVDTP_SBC_ALLOCATION_METHOD_SNR),
     2u,
-    (uint8_t)BT_AUDIO_MAX_BITPOOL
+    (uint8_t)BT_AUDIO_CAP_MAX_BITPOOL
 };
 static uint8_t g_sbcConfigBuf[4];
 
@@ -115,15 +133,178 @@ static uint32_t g_statsPrevSent    = 0;
 static uint32_t g_statsPrevMec     = 0;
 
 /* User controls (thread-safe via volatile / spinlock) */
-static ULONG            g_audioLock      = 0;
-static volatile DWORD   g_volume         = 80u;
-static volatile BOOL    g_muted          = FALSE;
-static volatile BOOL    g_captureEnabled = TRUE;
+static ULONG            g_audioLock       = 0;
+static volatile DWORD   g_volume          = 80u;
+static volatile BOOL    g_muted           = FALSE;
+static volatile BOOL    g_captureEnabled  = TRUE;
+static volatile BOOL    g_volDirty        = FALSE;
+static volatile DWORD   g_volDirtyTick    = 0;
 
-/* Pure-integer 440 Hz 2-second test tone generator (64-entry sine LUT, ZERO CRT!) */
+/* AVRCP Absolute Volume & Passthrough state (strictly on Core 2 BTstack worker thread!) */
+static uint16_t         g_avrcpCid              = 0;
+static BOOL             g_avrcpConnected        = FALSE;
+static BOOL             g_avrcpReady            = FALSE;
+static DWORD            g_avrcpReadyFallback    = 0;
+static volatile BOOL    g_avrcpAbsVolActive     = FALSE;
+static volatile BOOL    g_avrcpVolPush          = FALSE;
+static DWORD            g_avrcpVolRetryAt       = 0;
+static uint8_t          g_avrcpVolRetries       = 0;
+static DWORD            g_avrcpLastPushTick     = 0;
+static uint8_t          g_avrcpLastPushedAbs    = 0xFFu;
+
+/* Active Classic ACL handle & CONNECTED-state watchdog (fixes status=0x09 & status=0x67 hangs) */
+static hci_con_handle_t g_audioConHandle        = HCI_CON_HANDLE_INVALID;
+static DWORD            g_connectedSinceTick    = 0;
+static DWORD            g_avrcpConnectAt        = 0;
+static volatile uint32_t g_wakeNeededSamples    = 896u;
+
+/* Pending clean audio device switch queue (disconnect old -> wait SDP ready -> connect new!) */
+static BOOL             g_pendingSwitch   = FALSE;
+static hci_con_handle_t g_switchOldHandle = HCI_CON_HANDLE_INVALID; /* old ACL must be gone before paging the new device */
+static uint8_t          g_pendingAddr[6];
+static char             g_pendingName[BT360_IPC_NAME_LEN];
+static DWORD            g_pendingDeadline = 0;
+static DWORD            g_pendingEarliest = 0;
+
+/* Perceptual Q15 volume curve (~v^2.2) used ONLY when headphone does NOT support AVRCP Absolute Volume */
+static const uint16_t g_volGainQ15[101] = {
+        0,     1,     6,    15,    28,    45,    67,    94,   126,   164,
+      207,   255,   310,   370,   436,   508,   587,   672,   763,   861,
+      966,  1077,  1196,  1321,  1453,  1593,  1740,  1894,  2056,  2225,
+     2402,  2586,  2779,  2979,  3187,  3403,  3627,  3860,  4100,  4349,
+     4606,  4872,  5146,  5428,  5719,  6019,  6327,  6645,  6971,  7306,
+     7650,  8003,  8365,  8736,  9117,  9506,  9905, 10314, 10732, 11159,
+    11596, 12042, 12498, 12963, 13438, 13923, 14417, 14922, 15436, 15960,
+    16494, 17038, 17592, 18156, 18730, 19314, 19908, 20512, 21127, 21752,
+    22387, 23033, 23689, 24355, 25032, 25720, 26418, 27126, 27846, 28576,
+    29316, 30068, 30830, 31603, 32387, 32768, 32768, 32768, 32768, 32768,
+    32768
+};
+
+static BOOL start_a2dp_connect_now(const uint8_t bdAddr[6], const char* optionalName);
+
+typedef struct _BT_AUDIO_VOL_FILE {
+    uint32_t magic;
+    uint8_t  volume;
+    uint8_t  muted;
+    uint16_t reserved;
+} BT_AUDIO_VOL_FILE;
+
+static uint8_t pct_to_avrcp_vol(DWORD pct) {
+    uint32_t v;
+    if (pct == 0u) return 0u;
+    if (pct > 100u) pct = 100u;
+    v = (pct * 127u + 50u) / 100u;
+    if (v == 0u) v = 1u; /* Never send 0 for non-zero volume (avoids Apple/BTstack mute trap) */
+    if (v > 127u) v = 127u;
+    return (uint8_t)v;
+}
+
+static DWORD avrcp_vol_to_pct(uint8_t avrcpVol) {
+    DWORD pct;
+    if (avrcpVol >= 127u) return 100u;
+    pct = ((DWORD)avrcpVol * 100u + 63u) / 127u;
+    if (pct > 100u) pct = 100u;
+    return pct;
+}
+
+static VOID audio_vol_load(VOID) {
+    ANSI_STRING       pathStr;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK   iosb;
+    HANDLE            hFile = NULL;
+    NTSTATUS          st;
+
+    pathStr.Length        = (USHORT)strlen(BT_AUDIO_VOL_PATH);
+    pathStr.MaximumLength = (USHORT)(pathStr.Length + 1u);
+    pathStr.Buffer        = (PCHAR)BT_AUDIO_VOL_PATH;
+    oa.RootDirectory      = NULL;
+    oa.ObjectName         = &pathStr;
+    oa.Attributes         = OBJ_CASE_INSENSITIVE;
+
+    st = NtCreateFile(
+        &hFile,
+        GENERIC_READ | SYNCHRONIZE,
+        &oa,
+        &iosb,
+        NULL,
+        FILE_ATTRIBUTE_NORMAL,
+        FILE_SHARE_READ,
+        FILE_OPEN,
+        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE
+    );
+    if (NT_SUCCESS(st) && hFile != NULL) {
+        BT_AUDIO_VOL_FILE vf;
+        memset(&vf, 0, sizeof(vf));
+        st = NtReadFile(hFile, NULL, NULL, NULL, &iosb, &vf, (ULONG)sizeof(vf), NULL);
+        NtClose(hFile);
+        if (NT_SUCCESS(st) && iosb.Information == sizeof(vf) && vf.magic == BT_AUDIO_VOL_MAGIC && vf.volume <= 100u) {
+            g_volume = (DWORD)vf.volume;
+            g_muted  = vf.muted ? TRUE : FALSE;
+            BtLog_Printf("AUDIO VOL: Cargado volumen guardado %lu%% (mute=%d) desde /Hdd1/bt360_vol.bin.",
+                         (unsigned long)g_volume, (int)g_muted);
+        }
+    }
+}
+
+static VOID audio_vol_save(VOID) {
+    ANSI_STRING       pathStr;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK   iosb;
+    HANDLE            hFile = NULL;
+    NTSTATUS          st;
+    BT_AUDIO_VOL_FILE vf;
+
+    memset(&vf, 0, sizeof(vf));
+    vf.magic  = BT_AUDIO_VOL_MAGIC;
+    vf.volume = (uint8_t)((g_volume <= 100u) ? g_volume : 100u);
+    vf.muted  = g_muted ? 1u : 0u;
+
+    pathStr.Length        = (USHORT)strlen(BT_AUDIO_VOL_PATH);
+    pathStr.MaximumLength = (USHORT)(pathStr.Length + 1u);
+    pathStr.Buffer        = (PCHAR)BT_AUDIO_VOL_PATH;
+    oa.RootDirectory      = NULL;
+    oa.ObjectName         = &pathStr;
+    oa.Attributes         = OBJ_CASE_INSENSITIVE;
+
+    st = NtCreateFile(
+        &hFile,
+        GENERIC_WRITE | SYNCHRONIZE,
+        &oa,
+        &iosb,
+        NULL,
+        FILE_ATTRIBUTE_NORMAL,
+        FILE_SHARE_READ,
+        FILE_OVERWRITE_IF,
+        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | FILE_WRITE_THROUGH
+    );
+    if (NT_SUCCESS(st) && hFile != NULL) {
+        NtWriteFile(hFile, NULL, NULL, NULL, &iosb, &vf, (ULONG)sizeof(vf), NULL);
+        NtClose(hFile);
+    }
+}
+
+VOID BtAudio_NotifyVolume(DWORD volume0to100, BOOL muted) {
+    char   bar[11];
+    DWORD  filled;
+    size_t k;
+
+    if (volume0to100 > 100u) volume0to100 = 100u;
+    if (muted) {
+        BtLang_Notify(BL_MUTED);
+        return;
+    }
+    filled = (volume0to100 + 5u) / 10u;
+    if (filled > 10u) filled = 10u;
+    for (k = 0; k < 10u; k++) {
+        bar[k] = (k < (size_t)filled) ? '|' : '-';
+    }
+    bar[10] = '\0';
+    BtLang_Notify(BL_VOLUME, bar, (unsigned long)volume0to100);
+}
+
+/* Test jingle request/state (set from any thread, played by the BT worker) */
 static volatile BOOL     g_testToneActive    = FALSE;
-static uint32_t          g_testToneRemaining = 0;
-static uint32_t          g_testTonePhase     = 0; /* 16.16 fixed point index into 64-entry LUT */
 
 static const int16_t g_sineLut64[64] = {
         0,  1606,  3196,  4756,  6270,  7723,  9102, 10394,
@@ -136,12 +317,153 @@ static const int16_t g_sineLut64[64] = {
    -11585,-10394, -9102, -7723, -6270, -4756, -3196, -1606
 };
 
+/* --- Tiny integer synth (ZERO CRT): volume "tick" + test jingle, mixed into the outgoing PCM --- */
+#define BT_SYNTH_VOICES   4u
+#define BT_SYNTH_ATTACK   96u   /* 2 ms attack ramp (no click on note-on) */
+#define BT_JINGLE_END_MS  1900u
+
+typedef struct _BT_SYNTH_VOICE {
+    uint32_t phase;      /* 16.16 index into g_sineLut64 */
+    uint32_t step;
+    uint32_t amp;        /* Q16 peak amplitude, 0 = silent */
+    uint32_t age;        /* samples since note-on */
+    uint32_t panL;       /* Q15 */
+    uint32_t panR;       /* Q15 */
+    uint8_t  decayShift; /* per-sample exponential decay: amp -= amp >> decayShift */
+} BT_SYNTH_VOICE;
+
+typedef struct _BT_JINGLE_NOTE {
+    uint16_t freqHz;
+    uint16_t startMs;
+    uint8_t  decayShift;
+    uint8_t  pan;        /* 0 = left, 1 = right, 2 = center */
+} BT_JINGLE_NOTE;
+
+/* C-major arpeggio alternating left/right (checks both channels), then a centered G5+C6 chord */
+static const BT_JINGLE_NOTE g_jingle[] = {
+    {  523u,   0u, 12u, 0u },
+    {  659u, 150u, 12u, 1u },
+    {  784u, 300u, 12u, 0u },
+    { 1047u, 450u, 12u, 1u },
+    {  784u, 680u, 13u, 2u },
+    { 1047u, 680u, 13u, 2u }
+};
+#define BT_JINGLE_NOTES ((uint32_t)(sizeof(g_jingle) / sizeof(g_jingle[0])))
+
+static BT_SYNTH_VOICE    g_synth[BT_SYNTH_VOICES];
+static volatile uint32_t g_tickRequest = 0; /* volume+1 requested by BtAudio_SetVolume (any thread) */
+static volatile BOOL     g_jingleStart = FALSE;
+static uint32_t          g_jinglePos   = 0; /* samples since jingle start */
+static uint32_t          g_jingleNext  = 0; /* next g_jingle[] event */
+
+static VOID synth_note_on(uint32_t freqHz, uint32_t peak, uint8_t decayShift, uint32_t panL, uint32_t panR) {
+    uint32_t i;
+    uint32_t best = 0;
+    for (i = 1; i < BT_SYNTH_VOICES; i++) {
+        if (g_synth[i].amp < g_synth[best].amp) best = i;
+    }
+    g_synth[best].phase      = 0u;
+    g_synth[best].step       = ((freqHz << 16) / (uint32_t)g_sampleRate) * 64u;
+    g_synth[best].amp        = peak << 16;
+    g_synth[best].age        = 0u;
+    g_synth[best].panL       = panL;
+    g_synth[best].panR       = panR;
+    g_synth[best].decayShift = decayShift;
+}
+
+static BOOL synth_busy(VOID) {
+    uint32_t i;
+    for (i = 0; i < BT_SYNTH_VOICES; i++) {
+        if (g_synth[i].amp != 0u) return TRUE;
+    }
+    return FALSE;
+}
+
+/* Adds active voices (scaled by the user's volume gain) on top of dst, with int16 saturation */
+static VOID synth_mix(int16_t* dst, uint16_t numFrames, uint32_t gainQ15) {
+    uint32_t req = g_tickRequest;
+    uint16_t n;
+    uint32_t v;
+
+    if (req != 0u) {
+        g_tickRequest = 0u;
+        /* Pitch rises with the new level: 0% -> 520 Hz, 100% -> 1420 Hz, ~21 ms decay */
+        synth_note_on(520u + (req - 1u) * 9u, 6500u, 10u, 26000u, 26000u);
+    }
+    if (g_jingleStart) {
+        g_jingleStart = FALSE;
+        g_jinglePos   = 0u;
+        g_jingleNext  = 0u;
+    }
+    if (g_testToneActive) {
+        while (g_jingleNext < BT_JINGLE_NOTES &&
+               g_jinglePos * 1000u >= (uint32_t)g_jingle[g_jingleNext].startMs * (uint32_t)g_sampleRate) {
+            const BT_JINGLE_NOTE* nt = &g_jingle[g_jingleNext];
+            uint32_t pl = (nt->pan == 1u) ? 11000u : ((nt->pan == 0u) ? 31000u : 24000u);
+            uint32_t pr = (nt->pan == 0u) ? 11000u : ((nt->pan == 1u) ? 31000u : 24000u);
+            synth_note_on(nt->freqHz, 9000u, nt->decayShift, pl, pr);
+            g_jingleNext++;
+        }
+        g_jinglePos += numFrames;
+        if (g_jinglePos * 1000u >= BT_JINGLE_END_MS * (uint32_t)g_sampleRate && !synth_busy()) {
+            g_testToneActive = FALSE;
+        }
+    }
+    if (!synth_busy() || gainQ15 == 0u) {
+        return;
+    }
+
+    for (n = 0; n < numFrames; n++) {
+        int32_t l = 0;
+        int32_t r = 0;
+        for (v = 0; v < BT_SYNTH_VOICES; v++) {
+            BT_SYNTH_VOICE* sv = &g_synth[v];
+            uint32_t idx;
+            uint32_t frac;
+            int32_t  s0;
+            int32_t  s;
+            if (sv->amp == 0u) continue;
+            idx  = (sv->phase >> 16) & 63u;
+            frac = sv->phase & 0xFFFFu;
+            s0   = g_sineLut64[idx];
+            s    = s0 + (((int32_t)g_sineLut64[(idx + 1u) & 63u] - s0) * (int32_t)frac >> 16);
+            s   += ((int32_t)g_sineLut64[(idx * 2u) & 63u] * 5) >> 4; /* soft 2nd harmonic -> bell/piano timbre */
+            s    = (s * (int32_t)(sv->amp >> 16)) >> 14;
+            if (sv->age < BT_SYNTH_ATTACK) {
+                s = (s * (int32_t)sv->age) / (int32_t)BT_SYNTH_ATTACK;
+            }
+            l += (s * (int32_t)sv->panL) >> 15;
+            r += (s * (int32_t)sv->panR) >> 15;
+            sv->phase += sv->step;
+            sv->age++;
+            sv->amp -= sv->amp >> sv->decayShift;
+            if (sv->amp < (16u << 16)) sv->amp = 0u;
+        }
+        l = ((l >> 1) * (int32_t)gainQ15) >> 14;
+        r = ((r >> 1) * (int32_t)gainQ15) >> 14;
+        l += dst[n * 2u];
+        r += dst[n * 2u + 1u];
+        if (l > 32767) l = 32767;
+        if (l < -32768) l = -32768;
+        if (r > 32767) r = 32767;
+        if (r < -32768) r = -32768;
+        dst[n * 2u]      = (int16_t)l;
+        dst[n * 2u + 1u] = (int16_t)r;
+    }
+}
+
 /* --- Kernel MEC Audio Capture Callback (runs on XAudio Render Driver thread: ZERO CRT, ZERO locks!) --- */
+/* Soft-knee rational limiter above 0.85f: exact unity gain below -1.4 dBFS, smooth asymptote to +-1.0 (zero harsh clipping!) */
 static __inline int16_t float_to_pcm16(float x) {
     int32_t v;
-    if (x > 1.0f)  x = 1.0f;
-    if (x < -1.0f) x = -1.0f;
-    v = (int32_t)(x * 32767.0f);
+    if (x > 0.85f) {
+        float d = x - 0.85f;
+        x = 0.85f + (0.15f * d) / (0.15f + d);
+    } else if (x < -0.85f) {
+        float d = -x - 0.85f;
+        x = -(0.85f + (0.15f * d) / (0.15f + d));
+    }
+    v = (int32_t)(x * 32767.0f + ((x >= 0.0f) ? 0.5f : -0.5f));
     if (v > 32767)  v = 32767;
     if (v < -32768) v = -32768;
     return (int16_t)v;
@@ -194,7 +516,7 @@ static VOID MecAudioCallback(PVOID pContext) {
         }
     }
 
-    /* Downmix Xbox 360 6-channel planar (FL, FR, C, LFE, BL, BR) -> interleaved stereo int16_t */
+    /* Downmix Xbox 360 6-channel planar (FL, FR, C, LFE, BL, BR) -> interleaved stereo int16_t (ITU-R BS.775-3 unity + soft limiter) */
     for (i = 0; i < BT_AUDIO_MEC_SAMPLES; i++) {
         float fl  = g_mecFrame[0u * BT_AUDIO_MEC_SAMPLES + i];
         float fr  = g_mecFrame[1u * BT_AUDIO_MEC_SAMPLES + i];
@@ -203,8 +525,8 @@ static VOID MecAudioCallback(PVOID pContext) {
         float bl  = g_mecFrame[4u * BT_AUDIO_MEC_SAMPLES + i];
         float br  = g_mecFrame[5u * BT_AUDIO_MEC_SAMPLES + i];
 
-        float l = (fl + 0.7071f * c + 0.35f * lfe + 0.5f * bl) * 0.80f;
-        float r = (fr + 0.7071f * c + 0.35f * lfe + 0.5f * br) * 0.80f;
+        float l = fl + 0.7071f * c + 0.25f * lfe + 0.65f * bl;
+        float r = fr + 0.7071f * c + 0.25f * lfe + 0.65f * br;
 
         uint32_t slot = (wIdx + i) & BT_AUDIO_PCM_RING_MASK;
         g_pcmRing[slot * 2u]      = float_to_pcm16(l);
@@ -213,7 +535,11 @@ static VOID MecAudioCallback(PVOID pContext) {
 
     /* Xenon PPC weakly-ordered memory barrier: ensure all PCM writes land before advancing write index */
     __lwsync();
-    g_pcmWriteIdx = wIdx + BT_AUDIO_MEC_SAMPLES;
+    wIdx += BT_AUDIO_MEC_SAMPLES;
+    g_pcmWriteIdx = wIdx;
+    if ((wIdx - rIdx) >= g_wakeNeededSamples) {
+        BtWorker_Wake();
+    }
 }
 
 static VOID mec_start_if_needed(VOID) {
@@ -250,38 +576,24 @@ static VOID mec_stop_if_active(VOID) {
 /* Fill numFrames stereo int16_t samples from test tone or MEC ring buffer, then apply PCM volume & Mute */
 static VOID fill_pcm_frame(int16_t* dstStereo, uint16_t numFrames) {
     uint16_t i;
-    DWORD vol = g_volume;
-    BOOL  mut = g_muted;
+    DWORD    vol       = g_volume;
+    BOOL     mut       = g_muted;
+    /* When headphone controls hardware DAC volume via AVRCP Absolute Volume, keep PCM at 100% unity gain
+     * (ZERO double attenuation, full 16-bit SNR into SBC!). Otherwise apply perceptual Q15 curve. */
+    BOOL     hwAbsVol  = g_avrcpAbsVolActive;
+    uint32_t gainQ15   = 32768u;
 
     if (vol > 100u) vol = 100u;
-
-    if (g_testToneActive && g_testToneRemaining > 0u) {
-        /* 440 Hz phase step in 16.16 fixed-point across 64-entry sine LUT: (440 * 64 * 65536) / sampleRate */
-        uint32_t step = (g_sampleRate == 44100u) ? 41850u : 38448u;
-        for (i = 0; i < numFrames; i++) {
-            int16_t s = 0;
-            if (g_testToneRemaining > 0u) {
-                uint32_t idx = (g_testTonePhase >> 16) & 63u;
-                s = g_sineLut64[idx];
-                g_testTonePhase += step;
-                g_testToneRemaining--;
-            }
-            if (mut || vol == 0u) {
-                s = 0;
-            } else if (vol < 100u) {
-                s = (int16_t)(((int32_t)s * (int32_t)vol) / 100);
-            }
-            dstStereo[i * 2u]      = s;
-            dstStereo[i * 2u + 1u] = s;
-        }
-        if (g_testToneRemaining == 0u) {
-            g_testToneActive = FALSE;
-        }
-        return;
+    if (mut || vol == 0u) {
+        gainQ15 = 0u;
+    } else if (!hwAbsVol && vol < 100u) {
+        gainQ15 = (uint32_t)g_volGainQ15[vol];
     }
 
-    if (!g_captureEnabled || !g_mecActive) {
+    /* Test jingle replaces game audio while it plays; otherwise synth voices (volume tick) mix on top */
+    if (g_testToneActive || !g_captureEnabled || !g_mecActive) {
         memset(dstStereo, 0, (size_t)numFrames * 4u);
+        synth_mix(dstStereo, numFrames, gainQ15);
         return;
     }
 
@@ -304,41 +616,54 @@ static VOID fill_pcm_frame(int16_t* dstStereo, uint16_t numFrames) {
                 } else {
                     g_audioUnderruns++;
                 }
-                if (mut || vol == 0u) {
+                if (gainQ15 == 0u) {
                     l = 0;
                     r = 0;
-                } else if (vol < 100u) {
-                    l = (int16_t)(((int32_t)l * (int32_t)vol) / 100);
-                    r = (int16_t)(((int32_t)r * (int32_t)vol) / 100);
+                } else if (gainQ15 < 32768u) {
+                    l = (int16_t)(((int32_t)l * (int32_t)gainQ15) >> 15);
+                    r = (int16_t)(((int32_t)r * (int32_t)gainQ15) >> 15);
                 }
                 dstStereo[i * 2u]      = l;
                 dstStereo[i * 2u + 1u] = r;
             }
             g_pcmReadIdx = rIdx;
         } else {
-            /* 48000 Hz -> 44100 Hz lightweight fixed-point resampler (step = 48000/44100 * 65536 = 71331) */
+            /* 48000 Hz -> 44100 Hz linear-interpolated 16.16 fixed-point resampler (step = 71331) */
             const uint32_t step = 71331u;
             for (i = 0; i < numFrames; i++) {
-                int16_t l = 0, r = 0;
+                int16_t  l = 0, r = 0;
                 uint32_t adv = g_resamplePos >> 16;
+                uint32_t frac;
                 if (adv > 0u) {
                     if (adv > avail) adv = avail;
                     rIdx  += adv;
                     avail -= adv;
                     g_resamplePos &= 0xFFFFu;
                 }
-                if (avail > 0u) {
-                    uint32_t slot = rIdx & BT_AUDIO_PCM_RING_MASK;
-                    l = g_pcmRing[slot * 2u];
-                    r = g_pcmRing[slot * 2u + 1u];
+                frac = g_resamplePos & 0xFFFFu;
+                if (avail >= 2u) {
+                    uint32_t s0 = rIdx & BT_AUDIO_PCM_RING_MASK;
+                    uint32_t s1 = (rIdx + 1u) & BT_AUDIO_PCM_RING_MASK;
+                    int32_t  l0 = g_pcmRing[s0 * 2u];
+                    int32_t  r0 = g_pcmRing[s0 * 2u + 1u];
+                    int32_t  l1 = g_pcmRing[s1 * 2u];
+                    int32_t  r1 = g_pcmRing[s1 * 2u + 1u];
+                    l = (int16_t)(l0 + (((l1 - l0) * (int32_t)frac) >> 16));
+                    r = (int16_t)(r0 + (((r1 - r0) * (int32_t)frac) >> 16));
+                } else if (avail == 1u) {
+                    uint32_t s0 = rIdx & BT_AUDIO_PCM_RING_MASK;
+                    l = g_pcmRing[s0 * 2u];
+                    r = g_pcmRing[s0 * 2u + 1u];
+                } else {
+                    g_audioUnderruns++;
                 }
                 g_resamplePos += step;
-                if (mut || vol == 0u) {
+                if (gainQ15 == 0u) {
                     l = 0;
                     r = 0;
-                } else if (vol < 100u) {
-                    l = (int16_t)(((int32_t)l * (int32_t)vol) / 100);
-                    r = (int16_t)(((int32_t)r * (int32_t)vol) / 100);
+                } else if (gainQ15 < 32768u) {
+                    l = (int16_t)(((int32_t)l * (int32_t)gainQ15) >> 15);
+                    r = (int16_t)(((int32_t)r * (int32_t)gainQ15) >> 15);
                 }
                 dstStereo[i * 2u]      = l;
                 dstStereo[i * 2u + 1u] = r;
@@ -346,6 +671,7 @@ static VOID fill_pcm_frame(int16_t* dstStereo, uint16_t numFrames) {
             g_pcmReadIdx = rIdx;
         }
     }
+    synth_mix(dstStereo, numFrames, gainQ15);
 }
 
 static uint8_t calc_frames_per_packet(VOID) {
@@ -442,19 +768,59 @@ static void a2dp_source_packet_handler(uint8_t packet_type, uint16_t channel, ui
         case A2DP_SUBEVENT_SIGNALING_CONNECTION_ESTABLISHED: {
             uint8_t status = a2dp_subevent_signaling_connection_established_get_status(packet);
             uint16_t cid   = a2dp_subevent_signaling_connection_established_get_a2dp_cid(packet);
+            uint8_t prevAddr[6];
             if (status != ERROR_CODE_SUCCESS) {
                 BtLog_Printf("AUDIO A2DP: Conexion de senalizacion fallo (status=0x%02X)", (unsigned)status);
-                g_audioState = BT360_AUDIO_STATE_IDLE;
-                g_a2dpCid    = 0;
+                g_audioState         = BT360_AUDIO_STATE_IDLE;
+                g_a2dpCid            = 0;
+                g_audioConHandle     = HCI_CON_HANDLE_INVALID;
+                g_connectedSinceTick = 0;
+                g_remoteName[0]      = '\0';
+                if (g_pendingSwitch) {
+                    g_pendingEarliest = GetTickCount() + 250u;
+                }
                 return;
             }
-            g_a2dpCid    = cid;
-            g_audioState = BT360_AUDIO_STATE_CONNECTED;
-            a2dp_subevent_signaling_connection_established_get_bd_addr(packet, g_remoteAddr);
-            BtLog_Printf("AUDIO A2DP: Senalizacion establecida cid=0x%04X con %02X:%02X:%02X:%02X:%02X:%02X",
-                         (unsigned)cid,
-                         g_remoteAddr[0], g_remoteAddr[1], g_remoteAddr[2],
-                         g_remoteAddr[3], g_remoteAddr[4], g_remoteAddr[5]);
+            {
+                BOOL wasIncoming = (g_audioState == BT360_AUDIO_STATE_IDLE) ? TRUE : FALSE;
+                memcpy(prevAddr, g_remoteAddr, 6u);
+                g_a2dpCid            = cid;
+                g_audioConHandle     = a2dp_subevent_signaling_connection_established_get_con_handle(packet);
+                g_audioState         = BT360_AUDIO_STATE_CONNECTED;
+                g_connectedSinceTick = GetTickCount();
+                a2dp_subevent_signaling_connection_established_get_bd_addr(packet, g_remoteAddr);
+                /* Always re-lookup name if incoming address differs from stale g_remoteAddr! */
+                if (memcmp(prevAddr, g_remoteAddr, 6u) != 0 || g_remoteName[0] == '\0') {
+                    g_remoteName[0] = '\0';
+                    BtHost_LookupDeviceName(g_remoteAddr, g_remoteName, sizeof(g_remoteName));
+                }
+                BtLog_Printf("AUDIO A2DP: Senalizacion establecida cid=0x%04X handle=0x%04X (%s) con '%s' (%02X:%02X:%02X:%02X:%02X:%02X)",
+                             (unsigned)cid, (unsigned)g_audioConHandle,
+                             wasIncoming ? "ENTRANTE" : "SALIENTE",
+                             g_remoteName[0] ? g_remoteName : "Audio BT",
+                             g_remoteAddr[0], g_remoteAddr[1], g_remoteAddr[2],
+                             g_remoteAddr[3], g_remoteAddr[4], g_remoteAddr[5]);
+
+                /* Samsung Galaxy Buds quirk: when Buds initiate an incoming A2DP link without HFP,
+                 * their firmware tears down L2CAP ~9s later. Immediately promote to an outgoing
+                 * Xbox-initiated A2DP link (Master role) which stays rock-solid indefinitely! */
+                if (wasIncoming && !g_pendingSwitch && g_remoteName[0] != '\0' &&
+                    (strstr(g_remoteName, "Buds") != NULL || strstr(g_remoteName, "BUDS") != NULL ||
+                     strstr(g_remoteName, "buds") != NULL)) {
+                    DWORD now = GetTickCount();
+                    BtLog_Printf("AUDIO A2DP: Buds entrante detectado -> promoviendo a conexion saliente estable...");
+                    memcpy(g_pendingAddr, g_remoteAddr, 6u);
+                    memcpy(g_pendingName, g_remoteName, sizeof(g_pendingName));
+                    g_pendingSwitch   = TRUE;
+                    g_pendingEarliest = now + 350u;
+                    g_pendingDeadline = now + 6000u;
+                    a2dp_source_disconnect(cid);
+                    if (g_audioConHandle != HCI_CON_HANDLE_INVALID) {
+                        gap_disconnect(g_audioConHandle);
+                    }
+                    break;
+                }
+            }
             break;
         }
 
@@ -471,11 +837,16 @@ static void a2dp_source_packet_handler(uint8_t packet_type, uint16_t channel, ui
                                                         ? SBC_ALLOCATION_METHOD_SNR
                                                         : SBC_ALLOCATION_METHOD_LOUDNESS;
 
-            /* Clamp bitpool to 32..38 so CSR8510 ACL buffers (640 B x 4) never starve controllers */
-            if (chosenBp > BT_AUDIO_MAX_BITPOOL) chosenBp = BT_AUDIO_MAX_BITPOOL;
-            if (chosenBp < BT_AUDIO_MIN_BITPOOL) chosenBp = (minBp > BT_AUDIO_MIN_BITPOOL) ? minBp : BT_AUDIO_MIN_BITPOOL;
-            if (chosenBp > maxBp) chosenBp = maxBp;
-            if (chosenBp < minBp) chosenBp = minBp;
+            /* Dynamic SBC bitpool: 38 (~267 kbps) when BT gamepads are active; up to 53 (~357 kbps hi-fi) when audio-only! */
+            {
+                uint8_t dynMaxBp = BtHost_HasConnectedBtPad()
+                                     ? (uint8_t)BT_AUDIO_MAX_BITPOOL_COEX
+                                     : (uint8_t)BT_AUDIO_MAX_BITPOOL_SOLO;
+                if (chosenBp > dynMaxBp) chosenBp = dynMaxBp;
+                if (chosenBp < BT_AUDIO_MIN_BITPOOL) chosenBp = (minBp > BT_AUDIO_MIN_BITPOOL) ? minBp : BT_AUDIO_MIN_BITPOOL;
+                if (chosenBp > maxBp) chosenBp = maxBp;
+                if (chosenBp < minBp) chosenBp = minBp;
+            }
 
             g_sampleRate = (srate == 44100u || srate == 48000u) ? srate : 48000u;
             g_bitpool    = chosenBp;
@@ -538,10 +909,14 @@ static void a2dp_source_packet_handler(uint8_t packet_type, uint16_t channel, ui
             g_lastMecCount     = g_mecCallbacks;
             g_frameAccum       = 0;
             g_resamplePos      = 0;
+            g_tickRequest      = 0u; /* no stale volume tick when a stream (re)starts */
             mec_start_if_needed();
             BtLog_Printf("AUDIO A2DP: Streaming SBC ACTIVO (%uHz, bitpool=%u, frame=%u B)!",
                          (unsigned)g_sampleRate, (unsigned)g_bitpool, (unsigned)g_sbcFrameBytes);
-            BtXInput_Notify(L"BT360 Audio: Connected (A2DP SBC)");
+            BtLang_Notify(BL_DEV_CONNECTED,
+                          (g_remoteName[0] != '\0') ? g_remoteName : BtLang_Str(BL_AUDIO_DEFAULT_NAME));
+            /* AVRCP connect deferred 2.5s: its handshake competes for ACL and backs up the PCM ring at stream start */
+            g_avrcpConnectAt = GetTickCount() + 2500u;
             break;
         }
 
@@ -560,13 +935,34 @@ static void a2dp_source_packet_handler(uint8_t packet_type, uint16_t channel, ui
         case A2DP_SUBEVENT_SIGNALING_CONNECTION_RELEASED: {
             BOOL wasActive = (g_audioState == BT360_AUDIO_STATE_STREAMING ||
                               g_audioState == BT360_AUDIO_STATE_CONNECTED) ? TRUE : FALSE;
-            g_canSendPending = FALSE;
-            g_audioState     = BT360_AUDIO_STATE_IDLE;
-            g_a2dpCid        = 0;
+            hci_con_handle_t oldHandle = g_audioConHandle;
+            g_canSendPending     = FALSE;
+            g_audioState         = BT360_AUDIO_STATE_IDLE;
+            g_a2dpCid            = 0;
+            g_audioConHandle     = HCI_CON_HANDLE_INVALID;
+            g_connectedSinceTick = 0;
+            g_avrcpVolPush       = FALSE;
+            g_avrcpReady         = FALSE;
+            g_avrcpAbsVolActive  = FALSE;
+            if (g_avrcpCid != 0u) {
+                avrcp_disconnect(g_avrcpCid);
+                g_avrcpCid       = 0;
+                g_avrcpConnected = FALSE;
+            }
             mec_stop_if_active();
-            if (wasActive) {
-                BtLog_Printf("AUDIO A2DP: Dispositivo de audio desconectado.");
-                BtXInput_Notify(L"BT360 Audio: Disconnected");
+            if (wasActive && !g_pendingSwitch) {
+                const char* devName = (g_remoteName[0] != '\0') ? g_remoteName : BtLang_Str(BL_AUDIO_DEFAULT_NAME);
+                BtLog_Printf("AUDIO A2DP: Dispositivo de audio desconectado ('%s').", devName);
+                BtLang_Notify(BL_DEV_DISCONNECTED, devName);
+            }
+            g_remoteName[0] = '\0';
+            if (g_pendingSwitch) {
+                /* Close old Classic ACL immediately so switching devices doesn't hit CSR8510 status=0x09! */
+                if (oldHandle != HCI_CON_HANDLE_INVALID) {
+                    gap_disconnect(oldHandle);
+                    g_switchOldHandle = oldHandle;
+                }
+                g_pendingEarliest = GetTickCount() + 250u;
             }
             break;
         }
@@ -580,8 +976,10 @@ static void a2dp_source_packet_handler(uint8_t packet_type, uint16_t channel, ui
                 uint32_t avail  = g_pcmWriteIdx - g_pcmReadIdx;
                 uint32_t spp    = (uint32_t)g_numAudioFrames * (uint32_t)calc_frames_per_packet();
                 uint32_t needed = (g_sampleRate == 44100u) ? ((spp * 480u) / 441u + 4u) : spp;
+                g_wakeNeededSamples = needed ? needed : 896u;
                 if (needed > 0u && avail >= needed) {
-                    if (!BtHost_HasConnectedBtPad() ||
+                    /* Reserve 1 Classic ACL slot ONLY for Classic BR/EDR gamepads (BLE uses separate LE buffers!) */
+                    if (!BtHost_HasConnectedClassicBtPad() ||
                         hci_number_free_acl_slots_for_connection_type(BD_ADDR_TYPE_ACL) > 1) {
                         g_canSendPending = TRUE;
                         a2dp_source_stream_endpoint_request_can_send_now(g_a2dpCid, g_localSeid);
@@ -593,6 +991,151 @@ static void a2dp_source_packet_handler(uint8_t packet_type, uint16_t channel, ui
 
         default:
             break;
+    }
+}
+
+/* --- AVRCP Packet Handlers (Headphone +/- Volume Buttons <-> Xbox Sync) --- */
+static void avrcp_common_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* packet, uint16_t size) {
+    uint8_t subevent;
+    (void)channel;
+    (void)size;
+
+    if (packet_type != HCI_EVENT_PACKET) return;
+    if (hci_event_packet_get_type(packet) != HCI_EVENT_AVRCP_META) return;
+
+    subevent = hci_event_avrcp_meta_get_subevent_code(packet);
+    switch (subevent) {
+        case AVRCP_SUBEVENT_CONNECTION_ESTABLISHED: {
+            uint8_t  status = avrcp_subevent_connection_established_get_status(packet);
+            uint16_t cid    = avrcp_subevent_connection_established_get_avrcp_cid(packet);
+            if (status != ERROR_CODE_SUCCESS) {
+                BtLog_Printf("AUDIO AVRCP: Conexion fallo (status=0x%02X)", (unsigned)status);
+                g_avrcpConnected    = FALSE;
+                g_avrcpReady        = FALSE;
+                g_avrcpAbsVolActive = FALSE;
+                if (g_avrcpCid == cid) g_avrcpCid = 0;
+                return;
+            }
+            g_avrcpCid           = cid;
+            g_avrcpConnected     = TRUE;
+            g_avrcpReady         = FALSE;
+            g_avrcpAbsVolActive  = FALSE;
+            g_avrcpReadyFallback = GetTickCount() + 600u;
+            g_avrcpVolPush       = TRUE; /* Deferred until NOTIFICATION_STATE completes or 600ms fallback! */
+            g_avrcpVolRetries    = 0;
+            g_avrcpVolRetryAt    = 0;
+            BtLog_Printf("AUDIO AVRCP: Conectado cid=0x%04X -> registrando Volume Sync (%lu%%, modo silencioso)!",
+                         (unsigned)cid, (unsigned long)g_volume);
+            avrcp_controller_enable_notification(cid, AVRCP_NOTIFICATION_EVENT_VOLUME_CHANGED);
+            break;
+        }
+        case AVRCP_SUBEVENT_CONNECTION_RELEASED: {
+            uint16_t cid = avrcp_subevent_connection_released_get_avrcp_cid(packet);
+            if (cid == g_avrcpCid || g_avrcpCid == 0u) {
+                g_avrcpCid          = 0;
+                g_avrcpConnected    = FALSE;
+                g_avrcpReady        = FALSE;
+                g_avrcpAbsVolActive = FALSE;
+                g_avrcpVolPush      = FALSE;
+            }
+            BtLog_Printf("AUDIO AVRCP: Desconectado cid=0x%04X.", (unsigned)cid);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+static void avrcp_controller_event_handler(uint8_t packet_type, uint16_t channel, uint8_t* packet, uint16_t size) {
+    uint8_t subevent;
+    (void)channel;
+    (void)size;
+
+    if (packet_type != HCI_EVENT_PACKET) return;
+    if (hci_event_packet_get_type(packet) != HCI_EVENT_AVRCP_META) return;
+
+    subevent = hci_event_avrcp_meta_get_subevent_code(packet);
+    if (subevent == AVRCP_SUBEVENT_NOTIFICATION_STATE) {
+        uint8_t evtId = avrcp_subevent_notification_state_get_event_id(packet);
+        if (evtId == AVRCP_NOTIFICATION_EVENT_VOLUME_CHANGED) {
+            g_avrcpReady      = TRUE;
+            g_avrcpVolRetryAt = 0;
+            BtWorker_Wake();
+        }
+    } else if (subevent == AVRCP_SUBEVENT_SET_ABSOLUTE_VOLUME_RESPONSE) {
+        uint8_t ctype = avrcp_subevent_set_absolute_volume_response_get_command_type(packet);
+        if (ctype == AVRCP_CTYPE_RESPONSE_ACCEPTED || ctype == AVRCP_CTYPE_RESPONSE_CHANGED_STABLE) {
+            g_avrcpAbsVolActive = TRUE;
+        }
+    } else if (subevent == AVRCP_SUBEVENT_NOTIFICATION_VOLUME_CHANGED) {
+        uint8_t ctype  = avrcp_subevent_notification_volume_changed_get_command_type(packet);
+        uint8_t absVol = avrcp_subevent_notification_volume_changed_get_absolute_volume(packet);
+        DWORD   newPct = avrcp_vol_to_pct(absVol);
+        DWORD   now    = GetTickCount();
+        g_avrcpReady = TRUE;
+        /* Ignore initial INTERIM handshake report so our saved /Hdd1/bt360_vol.bin stays intact on connect */
+        if (ctype == AVRCP_CTYPE_RESPONSE_INTERIM) return;
+        g_avrcpAbsVolActive = TRUE;
+        /* Suppress echo of our own push within 400 ms */
+        if ((now - g_avrcpLastPushTick) < 400u && g_avrcpLastPushedAbs != 0xFFu) {
+            int diff = (int)absVol - (int)g_avrcpLastPushedAbs;
+            if (diff >= -1 && diff <= 1) return;
+        }
+        if (g_muted && newPct == 0u) return;
+        if (newPct != g_volume || (g_muted && newPct > 0u)) {
+            g_volume       = newPct;
+            if (newPct > 0u) g_muted = FALSE;
+            g_volDirty     = TRUE;
+            g_volDirtyTick = now;
+            BtLog_Printf("AUDIO AVRCP: Volumen desde audifonos -> %lu%% (abs=%u/127, silencioso)",
+                         (unsigned long)newPct, (unsigned)absVol);
+        }
+    }
+}
+
+static void avrcp_target_event_handler(uint8_t packet_type, uint16_t channel, uint8_t* packet, uint16_t size) {
+    uint8_t subevent;
+    (void)channel;
+    (void)size;
+
+    if (packet_type != HCI_EVENT_PACKET) return;
+    if (hci_event_packet_get_type(packet) != HCI_EVENT_AVRCP_META) return;
+
+    subevent = hci_event_avrcp_meta_get_subevent_code(packet);
+    if (subevent == AVRCP_SUBEVENT_NOTIFICATION_VOLUME_CHANGED) {
+        uint8_t absVol = avrcp_subevent_notification_volume_changed_get_absolute_volume(packet);
+        DWORD   newPct = avrcp_vol_to_pct(absVol);
+        g_volume       = newPct;
+        if (newPct > 0u) g_muted = FALSE;
+        g_volDirty     = TRUE;
+        g_volDirtyTick = GetTickCount();
+        BtLog_Printf("AUDIO AVRCP TG: Volumen recibido -> %lu%% (abs=%u/127, silencioso)",
+                     (unsigned long)newPct, (unsigned)absVol);
+    } else if (subevent == AVRCP_SUBEVENT_OPERATION) {
+        uint8_t opId    = avrcp_subevent_operation_get_operation_id(packet);
+        uint8_t pressed = avrcp_subevent_operation_get_button_pressed(packet);
+        if (!pressed) return;
+
+        if (opId == AVRCP_OPERATION_ID_VOLUME_UP) {
+            DWORD nv = (g_volume <= 95u) ? (g_volume + 5u) : 100u;
+            g_muted        = FALSE;
+            g_volume       = nv;
+            g_volDirty     = TRUE;
+            g_volDirtyTick = GetTickCount();
+            g_avrcpVolPush = TRUE;
+        } else if (opId == AVRCP_OPERATION_ID_VOLUME_DOWN) {
+            DWORD nv = (g_volume >= 5u) ? (g_volume - 5u) : 0u;
+            if (nv > 0u) g_muted = FALSE;
+            g_volume       = nv;
+            g_volDirty     = TRUE;
+            g_volDirtyTick = GetTickCount();
+            g_avrcpVolPush = TRUE;
+        } else if (opId == AVRCP_OPERATION_ID_MUTE) {
+            g_muted        = g_muted ? FALSE : TRUE;
+            g_volDirty     = TRUE;
+            g_volDirtyTick = GetTickCount();
+            g_avrcpVolPush = TRUE;
+        }
     }
 }
 
@@ -609,6 +1152,9 @@ VOID BtAudio_Init(VOID) {
     memset(g_mecFrame, 0, sizeof(g_mecFrame));
     g_audioLock = 0;
 
+    /* Load persisted volume & mute state from /Hdd1/bt360_vol.bin */
+    audio_vol_load();
+
     /* Dynamically resolve verified Xbox 360 kernel MEC audio capture exports (ord 800, 801, 802) */
     if (NT_SUCCESS(XexGetModuleHandle("xboxkrnl.exe", &hKrnl)) && hKrnl != NULL) {
         XexGetProcedureAddress(hKrnl, 800u, (PVOID*)&g_fnMecRegister);
@@ -620,11 +1166,27 @@ VOID BtAudio_Init(VOID) {
                      (PVOID)(uintptr_t)g_fnMecCapture);
     }
 
-    /* Initialize SDP Server + A2DP Source SDP record (Supported Features bit 0 = Player: 0x0001) */
+    /* Initialize SDP Server + A2DP Source + AVRCP Controller/Target SDP records */
     sdp_init();
     memset(g_a2dpSdpRecord, 0, sizeof(g_a2dpSdpRecord));
-    a2dp_source_create_sdp_record(g_a2dpSdpRecord, 0x10001u, 0x0001u, "BT360 Audio", "BT360");
+    a2dp_source_create_sdp_record(g_a2dpSdpRecord, 0x10001u, 0x0001u, "Blue360 Audio", "Blue360");
     sdp_register_service(g_a2dpSdpRecord);
+
+    memset(g_avrcpCtrlSdpRecord, 0, sizeof(g_avrcpCtrlSdpRecord));
+    avrcp_controller_create_sdp_record(g_avrcpCtrlSdpRecord, 0x10002u, 0x0003u, "Blue360 AVRCP CT", "Blue360");
+    sdp_register_service(g_avrcpCtrlSdpRecord);
+
+    memset(g_avrcpTargetSdpRecord, 0, sizeof(g_avrcpTargetSdpRecord));
+    avrcp_target_create_sdp_record(g_avrcpTargetSdpRecord, 0x10003u, 0x0001u, "Blue360 AVRCP TG", "Blue360");
+    sdp_register_service(g_avrcpTargetSdpRecord);
+
+    /* Initialize AVRCP Controller + Target (volume sync with Beats Solo Pro / Galaxy Buds Live) */
+    avrcp_init();
+    avrcp_register_packet_handler(&avrcp_common_packet_handler);
+    avrcp_controller_init();
+    avrcp_controller_register_packet_handler(&avrcp_controller_event_handler);
+    avrcp_target_init();
+    avrcp_target_register_packet_handler(&avrcp_target_event_handler);
 
     /* Initialize A2DP Source + 1 static SBC stream endpoint */
     a2dp_source_init();
@@ -639,9 +1201,12 @@ VOID BtAudio_Init(VOID) {
         sizeof(g_sbcConfigBuf)
     );
     if (localSep != NULL) {
+        avdtp_set_preferred_sampling_frequency(localSep, 48000u);
         g_localSeid = avdtp_stream_endpoint_seid(localSep);
-        BtLog_Printf("AUDIO A2DP: Source inicializado (local_seid=%u, SBC bitpool max=%u).",
-                     (unsigned)g_localSeid, (unsigned)BT_AUDIO_MAX_BITPOOL);
+        BtLog_Printf("AUDIO A2DP+AVRCP: Source inicializado (local_seid=%u, 48kHz pref, bitpool coex=%u / solo=%u).",
+                     (unsigned)g_localSeid,
+                     (unsigned)BT_AUDIO_MAX_BITPOOL_COEX,
+                     (unsigned)BT_AUDIO_MAX_BITPOOL_SOLO);
     } else {
         BtLog_Printf("AUDIO A2DP ERR: No se pudo crear stream endpoint SBC!");
     }
@@ -657,6 +1222,110 @@ VOID BtAudio_TickPassive(VOID) {
     DWORD now = GetTickCount();
     DWORD elapsedMs;
     uint32_t samplesPerPacket;
+
+    /* Execute queued audio device switch cleanly once previous connection is IDLE + SDP client is ready! */
+    if (g_pendingSwitch) {
+        BOOL readyNow;
+        BOOL timedOut;
+        /* Paging the new headset while the old ACL is still disconnecting wedges the CSR8510 clone (USB drop) */
+        if (g_switchOldHandle != HCI_CON_HANDLE_INVALID && hci_connection_for_handle(g_switchOldHandle) == NULL) {
+            g_switchOldHandle = HCI_CON_HANDLE_INVALID;
+        }
+        readyNow = (g_audioState == BT360_AUDIO_STATE_IDLE &&
+                    g_switchOldHandle == HCI_CON_HANDLE_INVALID &&
+                    (int32_t)(now - g_pendingEarliest) >= 0 &&
+                    sdp_client_ready()) ? TRUE : FALSE;
+        timedOut = ((int32_t)(now - g_pendingDeadline) >= 0 && sdp_client_ready()) ? TRUE : FALSE;
+        if (readyNow || timedOut) {
+            uint8_t nextAddr[6];
+            char    nextName[BT360_IPC_NAME_LEN];
+            g_pendingSwitch   = FALSE;
+            g_switchOldHandle = HCI_CON_HANDLE_INVALID;
+            if (timedOut && g_audioState != BT360_AUDIO_STATE_IDLE) {
+                g_a2dpCid        = 0;
+                g_audioState     = BT360_AUDIO_STATE_IDLE;
+                g_audioConHandle = HCI_CON_HANDLE_INVALID;
+            }
+            memcpy(nextAddr, g_pendingAddr, 6u);
+            memcpy(nextName, g_pendingName, sizeof(nextName));
+            BtLog_Printf("AUDIO A2DP: %s -> conectando ahora a '%s'...",
+                         readyNow ? "Cierre completado" : "Timeout cierre anterior", nextName);
+            start_a2dp_connect_now(nextAddr, nextName);
+        }
+    }
+
+    /* Watchdog for wedged CONNECTED-without-STREAMING state (e.g. incoming Buds Live L2CAP media hang):
+     * after 3.0s without stream, cleanly bounce and queue an immediate outgoing A2DP reconnect! */
+    if (g_audioState == BT360_AUDIO_STATE_CONNECTED && g_connectedSinceTick != 0u &&
+        (now - g_connectedSinceTick) >= 3000u) {
+        uint8_t retryAddr[6];
+        char    retryName[BT360_IPC_NAME_LEN];
+        memcpy(retryAddr, g_remoteAddr, 6u);
+        memcpy(retryName, g_remoteName, sizeof(retryName));
+        BtLog_Printf("AUDIO A2DP: Watchdog CONNECTED sin stream (3s) -> reiniciando conexion saliente limpia.");
+        g_connectedSinceTick = 0u;
+        if (!g_pendingSwitch && (retryAddr[0] | retryAddr[1] | retryAddr[2] | retryAddr[3] | retryAddr[4] | retryAddr[5]) != 0u) {
+            memcpy(g_pendingAddr, retryAddr, 6u);
+            memcpy(g_pendingName, retryName, sizeof(g_pendingName));
+            g_pendingSwitch   = TRUE;
+            g_pendingEarliest = now + 450u;
+            g_pendingDeadline = now + 8000u;
+        }
+        if (g_avrcpCid != 0u) {
+            avrcp_disconnect(g_avrcpCid);
+            g_avrcpCid          = 0;
+            g_avrcpConnected    = FALSE;
+            g_avrcpReady        = FALSE;
+            g_avrcpAbsVolActive = FALSE;
+        }
+        if (g_a2dpCid != 0u) {
+            a2dp_source_disconnect(g_a2dpCid);
+        } else if (g_audioConHandle != HCI_CON_HANDLE_INVALID) {
+            gap_disconnect(g_audioConHandle);
+        }
+    }
+
+    /* Deferred AVRCP connect (safe if headset already initiated it) */
+    if (g_avrcpConnectAt != 0u && (int32_t)(now - g_avrcpConnectAt) >= 0) {
+        g_avrcpConnectAt = 0u;
+        if (g_audioState == BT360_AUDIO_STATE_STREAMING && !g_avrcpConnected && g_avrcpCid == 0u) {
+            uint16_t avCid = 0;
+            if (avrcp_connect(g_remoteAddr, &avCid) == ERROR_CODE_SUCCESS) {
+                g_avrcpCid = avCid;
+            }
+        }
+    }
+
+    /* Debounced volume save to /Hdd1/bt360_vol.bin (600 ms after last change) */
+    if (g_volDirty && (now - g_volDirtyTick) >= 600u) {
+        g_volDirty = FALSE;
+        audio_vol_save();
+    }
+
+    /* Advance AVRCP ready fallback if headset ignores GET_CAPABILITIES */
+    if (g_avrcpConnected && !g_avrcpReady && (int32_t)(now - g_avrcpReadyFallback) >= 0) {
+        g_avrcpReady = TRUE;
+    }
+
+    /* Push pending Absolute Volume update with 50 ms retry on COMMAND_DISALLOWED (Option B silent sync!) */
+    if (g_avrcpVolPush && g_avrcpConnected && g_avrcpReady && g_avrcpCid != 0u &&
+        (int32_t)(now - g_avrcpVolRetryAt) >= 0) {
+        uint8_t absVol = pct_to_avrcp_vol(g_muted ? 0u : g_volume);
+        uint8_t st     = avrcp_controller_set_absolute_volume(g_avrcpCid, absVol);
+        if (st == ERROR_CODE_SUCCESS) {
+            g_avrcpVolPush       = FALSE;
+            g_avrcpVolRetries    = 0;
+            g_avrcpLastPushedAbs = absVol;
+            g_avrcpLastPushTick  = now;
+            avrcp_target_volume_changed(g_avrcpCid, absVol);
+        } else if (st == ERROR_CODE_COMMAND_DISALLOWED && g_avrcpVolRetries < 10u) {
+            g_avrcpVolRetries++;
+            g_avrcpVolRetryAt = now + 50u;
+        } else {
+            g_avrcpVolPush    = FALSE;
+            g_avrcpVolRetries = 0;
+        }
+    }
 
     /* Handle clean MEC re-enable after title switch (e.g. exiting BT360 Manager -> Aurora/Game) */
     if (g_mecResumeAtTick != 0u && (int32_t)(now - g_mecResumeAtTick) >= 0) {
@@ -720,10 +1389,11 @@ VOID BtAudio_TickPassive(VOID) {
         uint32_t avail = wIdx - rIdx;
         uint32_t needed = (g_sampleRate == 44100u) ? ((samplesPerPacket * 480u) / 441u + 4u) : samplesPerPacket;
 
-        /* Trim excess latency cleanly only if ring ever backed up > 128 ms */
+        /* Gentle latency trim only if ring ever backs up > 69 ms (trims to 32 ms instead of violent 40ms jumps) */
+        g_wakeNeededSamples = needed ? needed : 896u;
         if (avail > BT_AUDIO_TRIM_THRESHOLD) {
-            g_pcmReadIdx = wIdx - BT_AUDIO_PREBUFFER_FRAMES;
-            avail = BT_AUDIO_PREBUFFER_FRAMES;
+            g_pcmReadIdx = wIdx - BT_AUDIO_TRIM_TARGET;
+            avail = BT_AUDIO_TRIM_TARGET;
             g_audioDrops++;
         }
 
@@ -756,8 +1426,8 @@ VOID BtAudio_TickPassive(VOID) {
         }
 
         if (avail >= needed && !g_canSendPending) {
-            /* Coexistence backpressure: when BT gamepads are active, reserve >= 1 CSR8510 ACL buffer for HID! */
-            if (BtHost_HasConnectedBtPad() && hci_number_free_acl_slots_for_connection_type(BD_ADDR_TYPE_ACL) <= 1) {
+            /* Reserve 1 CSR8510 Classic ACL buffer ONLY for Classic BR/EDR gamepads (BLE uses separate LE buffers!) */
+            if (BtHost_HasConnectedClassicBtPad() && hci_number_free_acl_slots_for_connection_type(BD_ADDR_TYPE_ACL) <= 1) {
                 g_lastPaceTick = now;
                 return;
             }
@@ -785,20 +1455,9 @@ VOID BtAudio_TickPassive(VOID) {
     }
 }
 
-BOOL BtAudio_Connect(const uint8_t bdAddr[6], const char* optionalName) {
-    uint8_t status;
+static BOOL start_a2dp_connect_now(const uint8_t bdAddr[6], const char* optionalName) {
+    uint8_t  status;
     uint16_t cid = 0;
-
-    if (!g_audioInited || !g_btStackReady || bdAddr == NULL) {
-        return FALSE;
-    }
-
-    if (g_audioState != BT360_AUDIO_STATE_IDLE && g_a2dpCid != 0u) {
-        a2dp_source_disconnect(g_a2dpCid);
-        g_a2dpCid    = 0;
-        g_audioState = BT360_AUDIO_STATE_IDLE;
-        mec_stop_if_active();
-    }
 
     memcpy(g_remoteAddr, bdAddr, 6u);
     memset(g_remoteName, 0, sizeof(g_remoteName));
@@ -825,14 +1484,79 @@ BOOL BtAudio_Connect(const uint8_t bdAddr[6], const char* optionalName) {
     return TRUE;
 }
 
+BOOL BtAudio_Connect(const uint8_t bdAddr[6], const char* optionalName) {
+    if (!g_audioInited || !g_btStackReady || bdAddr == NULL) {
+        return FALSE;
+    }
+
+    /* Short-circuit if we are ALREADY streaming, connected, or connecting to this exact device! */
+    if (g_audioState != BT360_AUDIO_STATE_IDLE && memcmp(g_remoteAddr, bdAddr, 6u) == 0) {
+        return TRUE;
+    }
+
+    /* If another audio device is active/connecting OR sdp_client is still busy, queue a clean switch! */
+    if ((g_audioState != BT360_AUDIO_STATE_IDLE && g_a2dpCid != 0u) || !sdp_client_ready()) {
+        memcpy(g_pendingAddr, bdAddr, 6u);
+        memset(g_pendingName, 0, sizeof(g_pendingName));
+        if (optionalName != NULL && optionalName[0] != '\0') {
+            size_t len = strlen(optionalName);
+            if (len >= BT360_IPC_NAME_LEN) len = BT360_IPC_NAME_LEN - 1u;
+            memcpy(g_pendingName, optionalName, len);
+        }
+        g_pendingSwitch   = TRUE;
+        g_pendingEarliest = GetTickCount() + 250u;
+        g_pendingDeadline = GetTickCount() + 2500u;
+        BtLog_Printf("AUDIO A2DP: Cambiando de '%s' a '%s' (esperando cierre/SDP limpio)...",
+                     g_remoteName[0] ? g_remoteName : "Audio",
+                     g_pendingName[0] ? g_pendingName : "Nuevo Audio");
+        if (g_avrcpCid != 0u) {
+            avrcp_disconnect(g_avrcpCid);
+            g_avrcpCid          = 0;
+            g_avrcpConnected    = FALSE;
+            g_avrcpReady        = FALSE;
+            g_avrcpAbsVolActive = FALSE;
+        }
+        mec_stop_if_active();
+        if (g_a2dpCid != 0u && g_audioState != BT360_AUDIO_STATE_CONNECTING) {
+            a2dp_source_disconnect(g_a2dpCid);
+        }
+        return TRUE;
+    }
+
+    g_pendingSwitch = FALSE;
+    return start_a2dp_connect_now(bdAddr, optionalName);
+}
+
+VOID BtAudio_CancelPendingForAddr(const uint8_t bdAddr[6]) {
+    if (bdAddr != NULL && g_pendingSwitch && memcmp(g_pendingAddr, bdAddr, 6u) == 0) {
+        g_pendingSwitch = FALSE;
+    }
+}
+
 BOOL BtAudio_Disconnect(VOID) {
+    hci_con_handle_t oldHandle = g_audioConHandle;
+    g_pendingSwitch = FALSE;
+    if (g_avrcpCid != 0u) {
+        avrcp_disconnect(g_avrcpCid);
+        g_avrcpCid          = 0;
+        g_avrcpConnected    = FALSE;
+        g_avrcpReady        = FALSE;
+        g_avrcpAbsVolActive = FALSE;
+    }
+    g_avrcpVolPush = FALSE;
     if (g_a2dpCid != 0u) {
         a2dp_source_disconnect(g_a2dpCid);
         g_a2dpCid = 0;
     }
-    g_audioState     = BT360_AUDIO_STATE_IDLE;
-    g_canSendPending = FALSE;
-    g_testToneActive = FALSE;
+    if (oldHandle != HCI_CON_HANDLE_INVALID) {
+        gap_disconnect(oldHandle);
+        g_audioConHandle = HCI_CON_HANDLE_INVALID;
+    }
+    g_audioState         = BT360_AUDIO_STATE_IDLE;
+    g_connectedSinceTick = 0;
+    g_canSendPending     = FALSE;
+    g_testToneActive     = FALSE;
+    g_remoteName[0]      = '\0';
     mec_stop_if_active();
     return TRUE;
 }
@@ -843,12 +1567,19 @@ DWORD BtAudio_GetVolume(VOID) {
 
 BOOL BtAudio_SetVolume(DWORD volume0to100) {
     if (volume0to100 > 100u) volume0to100 = 100u;
-    g_volume = volume0to100;
+    g_volume       = volume0to100;
+    g_tickRequest  = volume0to100 + 1u; /* audible feedback in the headphones at the new level */
+    g_volDirty     = TRUE;
+    g_volDirtyTick = GetTickCount();
+    g_avrcpVolPush = TRUE;
     return TRUE;
 }
 
 BOOL BtAudio_SetMute(BOOL mute) {
-    g_muted = mute ? TRUE : FALSE;
+    g_muted        = mute ? TRUE : FALSE;
+    g_volDirty     = TRUE;
+    g_volDirtyTick = GetTickCount();
+    g_avrcpVolPush = TRUE;
     return TRUE;
 }
 
@@ -868,10 +1599,9 @@ BOOL BtAudio_SetCaptureEnabled(BOOL enable) {
 }
 
 BOOL BtAudio_PlayTestTone(VOID) {
-    g_testTonePhase     = 0u;
-    g_testToneRemaining = (uint32_t)g_sampleRate * 2u; /* Exact 2.0 seconds at active sample rate */
-    g_testToneActive    = TRUE;
-    BtLog_Printf("AUDIO TONE: Tono de prueba 440 Hz (2s) activado.");
+    g_jingleStart    = TRUE;
+    g_testToneActive = TRUE;
+    BtLog_Printf("AUDIO TONE: Melodia de prueba (izq/der + acorde) activada.");
     return TRUE;
 }
 
@@ -888,6 +1618,14 @@ VOID BtAudio_GetStatus(BT360_IPC_AUDIO_STATUS* outStatus) {
     outStatus->captureActive  = g_mecActive ? 1u : 0u;
     outStatus->testToneActive = g_testToneActive ? 1u : 0u;
     outStatus->bitpool        = g_bitpool;
+    {
+        uint8_t flags = 0;
+        if (g_avrcpConnected)          flags |= BT360_AFLAG_AVRCP_CONN;
+        if (g_avrcpAbsVolActive)       flags |= BT360_AFLAG_AVRCP_ABSVOL;
+        if (BtHost_HasConnectedBtPad()) flags |= BT360_AFLAG_COEX_MODE;
+        if (g_pendingSwitch)           flags |= BT360_AFLAG_SWITCHING;
+        outStatus->audioFlags = flags;
+    }
     memcpy(outStatus->bdAddr, g_remoteAddr, 6u);
     outStatus->sampleRate     = g_sampleRate;
     outStatus->framesSent     = g_framesSent;

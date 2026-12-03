@@ -1,6 +1,7 @@
 #include "bt360_usb_hid.h"
 #include "bt360_hid_parse.h"
 #include "bt360_xinput.h"
+#include "bt360_lang.h"
 #include "bt360_remap.h"
 #include "bt360_log.h"
 #include "krnl_usbd.h"
@@ -68,11 +69,13 @@ typedef struct _USB_HID_SLOT {
     BOOL              ds3LedPending;
     BOOL              firstReportLogged;
 
-    /* TRBs */
+    /* TRBs (dedicated close TRB per endpoint — NEVER reuse an active TRB inside its own callback!) */
     USB_CONTROL_TRB   ctrlTrb;
     USB_TRB           intInTrb;
     USB_TRB           intOutTrb;
-    USB_TRB           closeTrb;
+    USB_TRB           intOutCloseTrb;
+    USB_TRB           intInCloseTrb;
+    USB_TRB           ep0CloseTrb;
     BYTE              closeStage; /* 0=out, 1=in, 2=ep0 */
     volatile BOOL     closeInProgress;
 
@@ -97,6 +100,7 @@ typedef struct _USB_HID_SLOT {
     /* XInput binding (PASSIVE_LEVEL only) */
     int               xinputSlot;
     uint8_t           userIndex;
+    uint8_t           lastBattery; /* last value pushed to BtXInput_SetSlotBattery */
 } USB_HID_SLOT;
 
 static USB_HID_SLOT g_slots[USB_HID_MAX_SLOTS];
@@ -121,7 +125,7 @@ static VOID OnCtrlComplete(PUSB_TRB Trb, NTSTATUS Status);
 static VOID OnIntInComplete(PUSB_TRB Trb, NTSTATUS Status);
 static VOID OnIntOutComplete(PUSB_TRB Trb, NTSTATUS Status);
 static VOID OnCloseComplete(PUSB_TRB Trb, NTSTATUS Status);
-static VOID maybe_advance_close(int idx);
+static VOID advance_close_chain(int idx);
 
 static int find_slot_by_device(PVOID dev) {
     int i;
@@ -160,7 +164,11 @@ static int find_slot_by_out(PUSB_TRB trb) {
 static int find_slot_by_close(PUSB_TRB trb) {
     int i;
     for (i = 0; i < (int)USB_HID_MAX_SLOTS; i++) {
-        if (&g_slots[i].closeTrb == trb) return i;
+        if (&g_slots[i].intOutCloseTrb == trb ||
+            &g_slots[i].intInCloseTrb  == trb ||
+            &g_slots[i].ep0CloseTrb    == trb) {
+            return i;
+        }
     }
     return -1;
 }
@@ -350,11 +358,9 @@ static VOID OnCtrlComplete(PUSB_TRB Trb, NTSTATUS Status) {
     if (idx < 0) return;
     s = &g_slots[idx];
     s->ctrlBusy = FALSE;
-    if (s->removing) {
-        maybe_advance_close(idx);
+    if (s->removing || !s->inUse) {
         return;
     }
-    if (!s->inUse) return;
 
     if (s->initStep == UH_STEP_SET_CONFIG) {
         if (!NT_SUCCESS(Status)) {
@@ -511,11 +517,9 @@ static VOID OnIntInComplete(PUSB_TRB Trb, NTSTATUS Status) {
     if (idx < 0) return;
     s = &g_slots[idx];
     s->intInPending = FALSE;
-    if (s->removing) {
-        maybe_advance_close(idx);
+    if (s->removing || !s->inUse) {
         return;
     }
-    if (!s->inUse) return;
 
     if (!NT_SUCCESS(Status)) {
         if (Status != STATUS_CANCELLED && (ULONG)Status != 0xC0051011u && s->intInErrCount < 8u) {
@@ -546,11 +550,9 @@ static VOID OnIntOutComplete(PUSB_TRB Trb, NTSTATUS Status) {
     if (idx < 0) return;
     s = &g_slots[idx];
     s->intOutBusy = FALSE;
-    if (s->removing) {
-        maybe_advance_close(idx);
+    if (s->removing || !s->inUse) {
         return;
     }
-    if (!s->inUse) return;
 
     /* Advance Switch Pro USB init chain: 0x80 0x02 -> 0x80 0x04 -> subcmd 0x03 0x30 */
     if (s->padType == BT_PAD_SWITCH_PRO && s->switchInitStage < 3u) {
@@ -590,37 +592,37 @@ static VOID advance_close_chain(int idx) {
     USB_HID_SLOT* s = &g_slots[idx];
     if (s->closeStage == 0) {
         s->closeStage = 1;
-        if (s->intOutOpen) {
+        if (s->intOutOpen && s->device != NULL) {
             s->intOutOpen = FALSE;
-            s->closeTrb.endpoint      = s->intOutTrb.endpoint;
-            s->closeTrb.savedEndpoint = s->intOutTrb.endpoint;
-            s->closeTrb.callback      = OnCloseComplete;
-            s->closeTrb.flags         = 1;
-            UsbdQueueCloseEndpoint(s->device, &s->closeTrb);
+            memset(&s->intOutCloseTrb, 0, sizeof(s->intOutCloseTrb));
+            s->intOutCloseTrb.endpoint      = s->intOutTrb.endpoint;
+            s->intOutCloseTrb.savedEndpoint = s->intOutTrb.endpoint;
+            s->intOutCloseTrb.callback      = OnCloseComplete;
+            UsbdQueueCloseEndpoint(s->device, &s->intOutCloseTrb);
             return;
         }
     }
     if (s->closeStage == 1) {
         s->closeStage = 2;
-        if (s->intInOpen) {
+        if (s->intInOpen && s->device != NULL) {
             s->intInOpen = FALSE;
-            s->closeTrb.endpoint      = s->intInTrb.endpoint;
-            s->closeTrb.savedEndpoint = s->intInTrb.endpoint;
-            s->closeTrb.callback      = OnCloseComplete;
-            s->closeTrb.flags         = 1;
-            UsbdQueueCloseEndpoint(s->device, &s->closeTrb);
+            memset(&s->intInCloseTrb, 0, sizeof(s->intInCloseTrb));
+            s->intInCloseTrb.endpoint      = s->intInTrb.endpoint;
+            s->intInCloseTrb.savedEndpoint = s->intInTrb.endpoint;
+            s->intInCloseTrb.callback      = OnCloseComplete;
+            UsbdQueueCloseEndpoint(s->device, &s->intInCloseTrb);
             return;
         }
     }
     if (s->closeStage == 2) {
         s->closeStage = 3;
-        if (s->ep0Open) {
+        if (s->ep0Open && s->device != NULL) {
             s->ep0Open = FALSE;
-            s->closeTrb.endpoint      = s->ctrlTrb.trb.endpoint;
-            s->closeTrb.savedEndpoint = s->ctrlTrb.trb.endpoint;
-            s->closeTrb.callback      = OnCloseComplete;
-            s->closeTrb.flags         = 1;
-            UsbdQueueCloseDefaultEndpoint(s->device, &s->closeTrb);
+            memset(&s->ep0CloseTrb, 0, sizeof(s->ep0CloseTrb));
+            s->ep0CloseTrb.endpoint      = s->ctrlTrb.trb.endpoint;
+            s->ep0CloseTrb.savedEndpoint = s->ctrlTrb.trb.endpoint;
+            s->ep0CloseTrb.callback      = OnCloseComplete;
+            UsbdQueueCloseDefaultEndpoint(s->device, &s->ep0CloseTrb);
             return;
         }
     }
@@ -635,14 +637,6 @@ static VOID advance_close_chain(int idx) {
             UsbdRemoveDeviceComplete(dev);
         }
     }
-}
-
-static VOID maybe_advance_close(int idx) {
-    USB_HID_SLOT* s = &g_slots[idx];
-    if (!s->removing || s->closeInProgress) return;
-    if (s->intInPending || s->intOutBusy || s->ctrlBusy) return;
-    s->closeInProgress = TRUE;
-    advance_close_chain(idx);
 }
 
 static VOID OnCloseComplete(PUSB_TRB Trb, NTSTATUS Status) {
@@ -737,6 +731,7 @@ BOOL BtUsbHid_AddDevice(PVOID device, USHORT vid, USHORT pid, BYTE ifNum) {
     s->padType    = BtHid_DetectPadType(NULL, vid, pid, FALSE);
     s->xinputSlot = -1;
     s->userIndex  = 0xFFu;
+    s->lastBattery = BT360_BATT_UNKNOWN;
 
     BtLog_Printf("USB HID ADD: %s (%04X:%04X) if=%u slot=%d",
                  BtHid_PadTypeName(s->padType), (unsigned)vid, (unsigned)pid, (unsigned)ifNum, idx);
@@ -769,31 +764,23 @@ BOOL BtUsbHid_RemoveDevice(PVOID device) {
                  BtHid_PadTypeName(s->padType), (unsigned)s->vid, (unsigned)s->pid);
     s->removing        = TRUE;
     s->ready           = FALSE;
+    s->outQueued       = FALSE;
     s->needDetach      = TRUE;
     s->closeStage      = 0;
     s->closeInProgress = FALSE;
 
-    if (s->intInPending) UsbdCancelAsyncTransfer(&s->intInTrb);
-    if (s->intOutBusy)   UsbdCancelAsyncTransfer(&s->intOutTrb);
-    if (s->ctrlBusy)     UsbdCancelAsyncTransfer(&s->ctrlTrb.trb);
+    if (s->intInPending) {
+        UsbdCancelAsyncTransfer(&s->intInTrb);
+    }
 
-    /* Only close endpoints once all cancelled async TRBs have completed! */
-    maybe_advance_close(idx);
+    /* Start endpoint close chain immediately (identical to hci_transport_xb360.c, zero deadlock!) */
+    s->closeInProgress = TRUE;
+    advance_close_chain(idx);
     return TRUE;
 }
 
 static VOID notify_usb_pad_connected(uint8_t userIndex, BT360_PAD_TYPE padType) {
-    WCHAR msg[96];
-    char  ascii[96];
-    size_t i;
-    RtlSnprintf(ascii, sizeof(ascii) - 1u, "BT360 USB: %s connected (Player %u)",
-                BtHid_PadTypeName(padType), (unsigned)(userIndex + 1u));
-    ascii[sizeof(ascii) - 1u] = '\0';
-    for (i = 0; i < 95u && ascii[i]; i++) {
-        msg[i] = (WCHAR)(unsigned char)ascii[i];
-    }
-    msg[i] = L'\0';
-    BtXInput_Notify(msg);
+    BtLang_Notify(BL_USB_PAD_CONNECTED, BtHid_PadTypeName(padType), (unsigned)(userIndex + 1u));
 }
 
 VOID BtUsbHid_TickPassive(VOID) {
@@ -806,16 +793,18 @@ VOID BtUsbHid_TickPassive(VOID) {
 
         if (s->needNotifyPair) {
             s->needNotifyPair = FALSE;
-            BtXInput_Notify(L"BT360: DualShock 3 paired! Ready for USB & Bluetooth");
+            BtLang_Notify(BL_DS3_PAIRED_READY);
         }
 
         if (s->needDetach) {
+            int oldSlot = s->xinputSlot;
+            s->xinputSlot = -1;
+            s->userIndex  = 0xFFu;
+            __lwsync();
             s->needDetach = FALSE;
-            if (s->xinputSlot >= 0) {
-                BtXInput_DetachSlot(s->xinputSlot);
-                s->xinputSlot = -1;
-                s->userIndex  = 0xFFu;
-                BtXInput_Notify(L"BT360 USB: Controller disconnected");
+            if (oldSlot >= 0) {
+                BtXInput_DetachSlot(oldSlot);
+                BtLang_Notify(BL_USB_PAD_DISCONNECTED);
             }
             continue;
         }
@@ -884,6 +873,13 @@ VOID BtUsbHid_TickPassive(VOID) {
                                       (dLen > 0) ? s->hidDesc : NULL,
                                       dLen, &gp, &guide)) {
                     BtXInput_UpdateState(s->xinputSlot, &gp, guide);
+                    {
+                        uint8_t batt = BtHid_ExtractBattery(s->padType, localReport, rLen);
+                        if (batt != BT360_BATT_UNKNOWN && batt != s->lastBattery) {
+                            s->lastBattery = batt;
+                            BtXInput_SetSlotBattery(s->xinputSlot, batt);
+                        }
+                    }
                 }
             }
         }

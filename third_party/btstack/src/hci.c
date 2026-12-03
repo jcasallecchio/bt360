@@ -3050,6 +3050,8 @@ static void hci_init_report_minimum_supported_connection_interval(const uint8_t 
 }
 #endif
 
+static uint8_t bt360_hci_watchdog_consec = 0;
+
 static void handle_command_complete_event(uint8_t * packet, uint16_t size){
     if (size < OFFSET_OF_DATA_IN_COMMAND_COMPLETE){
         log_info("Malformed command complete event, size %u", size);
@@ -3080,6 +3082,7 @@ static void handle_command_complete_event(uint8_t * packet, uint16_t size){
 
     // get num cmd packets - limit to 1 to reduce complexity
     hci_stack->num_cmd_packets = packet[2] ? 1 : 0;
+    bt360_hci_watchdog_consec = 0;
 
     uint16_t opcode = hci_event_command_complete_get_command_opcode(packet);
     switch (opcode){
@@ -3573,6 +3576,7 @@ static void handle_command_status_event(uint8_t * packet, uint16_t size) {
 
     // get num cmd packets - limit to 1 to reduce complexity
     hci_stack->num_cmd_packets = packet[3] ? 1 : 0;
+    bt360_hci_watchdog_consec = 0;
 
     // get opcode and command status
     uint16_t opcode = hci_event_command_status_get_command_opcode(packet);
@@ -4860,8 +4864,9 @@ static void event_handler(uint8_t *packet, uint16_t size){
                 const uint8_t * features = &packet[5];
                 hci_handle_remote_features_page_0(conn, features);
 
-                // read extended features if possible
-                if (hci_command_supported(SUPPORTED_HCI_COMMAND_READ_REMOTE_EXTENDED_FEATURES)
+                // read extended features if possible (skip on CSR8510 clones: manufacturer 0x000a wedges on incoming Buds!)
+                if ((hci_stack->manufacturer != 0x000au)
+                && hci_command_supported(SUPPORTED_HCI_COMMAND_READ_REMOTE_EXTENDED_FEATURES)
                 && ((conn->remote_supported_features[0] & 2) != 0)) {
                     conn->bonding_flags |= BONDING_REQUEST_REMOTE_FEATURES_PAGE_1;
                     break;
@@ -5181,9 +5186,11 @@ static void event_handler(uint8_t *packet, uint16_t size){
             if (hci_event_encryption_key_refresh_complete_get_status(packet) == ERROR_CODE_SUCCESS) {
                 // Encryption has been updated with link key stored in connection, track link key type
                 conn->encryption_key_type = conn->link_key_type;
-                // For Classic, we need to validate encryption key size first, if possible (== supported by Controller)
+                // For Classic, reuse already-validated key size on refresh (avoids CSR8510 REV_8891 cmd wedge!)
                 if (hci_is_le_connection(conn) == false) {
-                    if (hci_command_supported(SUPPORTED_HCI_COMMAND_READ_ENCRYPTION_KEY_SIZE)) {
+                    if (conn->encryption_key_size > 0) {
+                        hci_handle_read_encryption_key_size_complete(conn, conn->encryption_key_size);
+                    } else if (hci_command_supported(SUPPORTED_HCI_COMMAND_READ_ENCRYPTION_KEY_SIZE)) {
                        // validate encryption key size
                         conn->bonding_flags |= BONDING_SEND_READ_ENCRYPTION_KEY_SIZE;
                     } else {
@@ -5269,6 +5276,10 @@ static void event_handler(uint8_t *packet, uint16_t size){
 
             // release packet buffer without HCI_EVENT_TRANSPORT_PACKET_SENT (as it will be later)
             hci_stack->hci_packet_buffer_reserved = false;
+
+            // BT360: give queued HCI commands (LE create connection, inquiry, scan) the free buffer before
+            // L2CAP refills it below; a continuous A2DP stream otherwise starves the command path forever.
+            hci_run();
 
 #ifdef ENABLE_LE_ISOCHRONOUS_STREAMS
             hci_iso_notify_can_send_now();
@@ -6707,7 +6718,9 @@ static bool hci_classic_operation_active(void) {
         hci_connection_t *connection = (hci_connection_t *) it;
         switch (connection->state) {
             case SENT_CREATE_CONNECTION:
-            case SENT_CANCEL_CONNECTION:
+            case RECEIVED_CONNECTION_REQUEST:
+            case ACCEPTED_CONNECTION_REQUEST:
+            case SEND_DISCONNECT:
             case SENT_DISCONNECT:
                 return true;
             default:
@@ -12016,10 +12029,15 @@ hci_stack_t * hci_get_stack() {
 
 #endif
 
+extern "C" uint8_t bt360_get_le_whitelist_capacity(void) {
+    return (hci_stack != NULL) ? hci_stack->le_whitelist_capacity : 0u;
+}
+
 extern "C" int bt360_hci_watchdog_tick(uint32_t now_ms) {
     static uint32_t zero_since_ms = 0;
     if (hci_stack == NULL || hci_stack->state != HCI_STATE_WORKING) {
         zero_since_ms = 0;
+        bt360_hci_watchdog_consec = 0;
         return 0;
     }
     if (hci_stack->num_cmd_packets == 0) {
@@ -12027,6 +12045,12 @@ extern "C" int bt360_hci_watchdog_tick(uint32_t now_ms) {
             zero_since_ms = (now_ms != 0) ? now_ms : 1;
         } else if ((int32_t)(now_ms - zero_since_ms) >= 1800) {
             zero_since_ms = 0;
+            bt360_hci_watchdog_consec++;
+            if (bt360_hci_watchdog_consec >= 3) {
+                bt360_hci_watchdog_consec = 0;
+                hci_stack->num_cmd_packets = 1;
+                return 2; /* Signal host to perform clean HCI_POWER_OFF -> HCI_POWER_ON soft-reset */
+            }
             hci_stack->num_cmd_packets = 1;
             hci_run();
             return 1;

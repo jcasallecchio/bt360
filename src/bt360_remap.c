@@ -314,26 +314,50 @@ BOOL BtRemap_GetBypass(VOID) {
     return g_remapBypass;
 }
 
-static SHORT apply_axis_deadzone_and_invert(SHORT val, int32_t dzThresh, BOOL invert) {
-    int32_t v = (int32_t)val;
-    int32_t absV = (v < 0) ? -v : v;
-    if (dzThresh > 0) {
-        if (absV <= dzThresh) {
-            v = 0;
+static uint32_t isqrt_u64(uint64_t n) {
+    uint64_t r = 0;
+    uint64_t bit = ((uint64_t)1u) << 62;
+    while (bit > n) bit >>= 2;
+    while (bit != 0u) {
+        if (n >= r + bit) {
+            n -= r + bit;
+            r = (r >> 1) + bit;
         } else {
-            /* Rescale smoothly from [dzThresh..32767] -> [0..32767] */
-            int32_t range = 32767 - dzThresh;
-            int32_t scaled = ((absV - dzThresh) * 32767) / range;
-            if (scaled > 32767) scaled = 32767;
-            v = (v < 0) ? -scaled : scaled;
+            r >>= 1;
+        }
+        bit >>= 2;
+    }
+    return (uint32_t)r;
+}
+
+/* True circular/radial deadzone (integer-only, zero FPU) + optional axis inversion */
+static VOID apply_radial_deadzone_and_invert(SHORT inX, SHORT inY, int32_t dzThresh,
+                                             BOOL invX, BOOL invY,
+                                             SHORT* outX, SHORT* outY) {
+    int64_t x = (int64_t)inX;
+    int64_t y = (int64_t)inY;
+    if (dzThresh > 0) {
+        uint64_t mag2 = (uint64_t)(x * x + y * y);
+        uint32_t mag  = isqrt_u64(mag2);
+        if (mag <= (uint32_t)dzThresh) {
+            x = 0;
+            y = 0;
+        } else if (mag < 32767u) {
+            int64_t range  = (int64_t)(32767 - dzThresh);
+            int64_t scaled = ((int64_t)(mag - (uint32_t)dzThresh) * 32767LL) / range;
+            if (scaled > 32767LL) scaled = 32767LL;
+            x = (x * scaled) / (int64_t)mag;
+            y = (y * scaled) / (int64_t)mag;
         }
     }
-    if (invert) {
-        v = -v;
-        if (v > 32767)  v = 32767;
-        if (v < -32768) v = -32768;
-    }
-    return (SHORT)v;
+    if (invX) x = -x;
+    if (invY) y = -y;
+    if (x > 32767LL)  x = 32767LL;
+    if (x < -32768LL) x = -32768LL;
+    if (y > 32767LL)  y = 32767LL;
+    if (y < -32768LL) y = -32768LL;
+    *outX = (SHORT)x;
+    *outY = (SHORT)y;
 }
 
 VOID BtRemap_Apply(
@@ -367,6 +391,11 @@ VOID BtRemap_Apply(
     if (idx < 0) {
         KfReleaseSpinLock(&g_remapLock, oldIrql);
         *outMapped = *inRaw;
+        /* Apply subtle default 12% radial anti-drift floor even without a saved remap profile */
+        apply_radial_deadzone_and_invert(inRaw->sThumbLX, inRaw->sThumbLY, 3932, FALSE, FALSE,
+                                         &outMapped->sThumbLX, &outMapped->sThumbLY);
+        apply_radial_deadzone_and_invert(inRaw->sThumbRX, inRaw->sThumbRY, 3932, FALSE, FALSE,
+                                         &outMapped->sThumbRX, &outMapped->sThumbRY);
         if (outGuide != NULL) *outGuide = inGuide;
         return;
     }
@@ -445,14 +474,21 @@ VOID BtRemap_Apply(
     }
 
     dzThresh = ((int32_t)prof.deadzonePct * 32767) / 100;
+    if (dzThresh < 3932 && prof.deadzonePct == 0u) {
+        dzThresh = 3932; /* Subtle 12% radial anti-drift floor unless user explicitly set >0% */
+    }
 
     outMapped->wButtons      = outButtons;
     outMapped->bLeftTrigger  = outLT;
     outMapped->bRightTrigger = outRT;
-    outMapped->sThumbLX      = apply_axis_deadzone_and_invert(lx, dzThresh, (prof.flags & BT360_REMAP_FLAG_INVERT_LX) != 0u);
-    outMapped->sThumbLY      = apply_axis_deadzone_and_invert(ly, dzThresh, (prof.flags & BT360_REMAP_FLAG_INVERT_LY) != 0u);
-    outMapped->sThumbRX      = apply_axis_deadzone_and_invert(rx, dzThresh, (prof.flags & BT360_REMAP_FLAG_INVERT_RX) != 0u);
-    outMapped->sThumbRY      = apply_axis_deadzone_and_invert(ry, dzThresh, (prof.flags & BT360_REMAP_FLAG_INVERT_RY) != 0u);
+    apply_radial_deadzone_and_invert(lx, ly, dzThresh,
+                                     (prof.flags & BT360_REMAP_FLAG_INVERT_LX) != 0u,
+                                     (prof.flags & BT360_REMAP_FLAG_INVERT_LY) != 0u,
+                                     &outMapped->sThumbLX, &outMapped->sThumbLY);
+    apply_radial_deadzone_and_invert(rx, ry, dzThresh,
+                                     (prof.flags & BT360_REMAP_FLAG_INVERT_RX) != 0u,
+                                     (prof.flags & BT360_REMAP_FLAG_INVERT_RY) != 0u,
+                                     &outMapped->sThumbRX, &outMapped->sThumbRY);
     if (outGuide != NULL) {
         *outGuide = mappedGuide;
     }

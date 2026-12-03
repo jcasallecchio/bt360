@@ -14,13 +14,14 @@
 #define ENABLE_LE_CENTRAL
 #define ENABLE_GATT_CLIENT_PAIRING
 #define ENABLE_LE_DATA_LENGTH_EXTENSION
+#define ENABLE_HCI_SERIALIZED_CONTROLLER_OPERATIONS
 
 /* Route BTstack error/info logs through hci_dump_t -> BtLog_Printf (ZERO libcmt printf!) */
 #define ENABLE_LOG_ERROR
 #define ENABLE_LOG_INFO
 
-/* Hardware-verified CSR8510 REV_2520 ACL limits (from Phase 1 HCI_Read_Buffer_Size) */
-#define HCI_ACL_PAYLOAD_SIZE              640
+/* Hardware-verified CSR8510 ACL limits (REV_8891=679 B 2-DH5, REV_2520 auto-clamps to 640 B in hci.c) */
+#define HCI_ACL_PAYLOAD_SIZE              679
 #define HCI_INCOMING_PRE_BUFFER_SIZE      6
 #define HCI_OUTGOING_PRE_BUFFER_SIZE      4
 #define MAX_NR_CONTROLLER_ACL_BUFFERS     4
@@ -31,18 +32,19 @@
 #define MAX_NR_L2CAP_SERVICES             10
 #define MAX_NR_L2CAP_CHANNELS             24
 #define MAX_NR_HID_HOST_CONNECTIONS       4
-#define MAX_NR_SERVICE_RECORD_ITEMS       8
+#define MAX_NR_SERVICE_RECORD_ITEMS       12
 #define MAX_NR_GATT_CLIENTS               4
 #define MAX_NR_HIDS_HOSTS                 4
+#define MAX_NR_BATTERY_SERVICE_CLIENTS    4
 #define MAX_NR_SM_LOOKUP_ENTRIES          4
 #define MAX_NR_WHITELIST_ENTRIES          8
 #define MAX_NR_LE_DEVICE_DB_ENTRIES       8
 #define MAX_NR_BTSTACK_LINK_KEY_DB_MEMORY_ENTRIES 8
 
-/* Phase 3 A2DP Source + AVDTP + SBC (1 simultaneous audio device alongside controllers) */
+/* Phase 3 A2DP Source + AVDTP + AVRCP Absolute Volume + SBC (2 AVDTP slots allow clean instant audio device switching!) */
 #define MAX_NR_AVDTP_STREAM_ENDPOINTS     1
-#define MAX_NR_AVDTP_CONNECTIONS          1
-#define MAX_NR_AVRCP_CONNECTIONS          0
+#define MAX_NR_AVDTP_CONNECTIONS          2
+#define MAX_NR_AVRCP_CONNECTIONS          2
 #define MAX_NR_AVRCP_BROWSING_CONNECTIONS 0
 #define MAX_NR_RFCOMM_MULTIPLEXERS        0
 #define MAX_NR_RFCOMM_SERVICES            0
@@ -55,9 +57,9 @@
 #define NVM_NUM_LINK_KEYS                 12
 #define NVM_NUM_DEVICE_DB_ENTRIES         12
 
-/* Max ATT/GATT MTU for Xbox One S / Series X|S BLE HOGP */
+/* Max ATT/GATT MTU for Xbox One S / Series X|S BLE HOGP + Battery Service (BAS) */
 #define MAX_ATT_DB_SIZE                   256
-#define MAX_NR_GATT_SUBCLIENTS            4
+#define MAX_NR_GATT_SUBCLIENTS            8
 
 /* Custom assert routed to BtLog_Printf (never crashes Xbox 360 kernel!) */
 #define HAVE_ASSERT

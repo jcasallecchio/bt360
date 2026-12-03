@@ -2,6 +2,7 @@
 #include "bt360_ipc.h"
 #include "bt360_log.h"
 #include "bt360_xinput.h"
+#include "bt360_lang.h"
 #include "bt360_remap.h"
 #include "bt360_audio.h"
 #include "bt360_hid_parse.h"
@@ -30,6 +31,7 @@
 #include "ble/le_device_db_tlv.h"
 #include "ble/gatt_client.h"
 #include "ble/gatt-service/hids_host.h"
+#include "ble/gatt-service/battery_service_client.h"
 #include <string.h>
 
 #define BT_HID_DESC_STORAGE_SIZE    4096u
@@ -45,21 +47,25 @@ typedef struct _BT_FAILED_DEV {
 } BT_FAILED_DEV;
 
 typedef struct _BT_ACTIVE_PAD {
-    BOOL           inUse;
-    BOOL           isBle;
-    int            xinputSlot;
-    uint8_t        userIndex;
-    bd_addr_t      bdAddr;
-    bd_addr_type_t addrType;
+    BOOL             inUse;
+    BOOL             isBle;
+    int              xinputSlot;
+    uint8_t          userIndex;
+    bd_addr_t        bdAddr;
+    bd_addr_type_t   addrType;
     hci_con_handle_t conHandle;
-    uint16_t       hidCid;     /* hid_host cid (Classic) or hids_host cid (BLE) */
-    BT360_PAD_TYPE padType;
-    uint8_t        switchCounter;
-    BOOL           initReportSent;
-    BOOL           descriptorReady;
-    BOOL           ds3LedSent;
-    BOOL           firstReportLogged;
-    char           name[BT360_IPC_NAME_LEN];
+    uint16_t         hidCid;     /* hid_host cid (Classic) or hids_host cid (BLE) */
+    uint16_t         batteryCid; /* BLE Battery Service Client cid (0 if none) */
+    uint8_t          batteryInfo;/* BT360_BATT_UNKNOWN or (pct 0..100 | BT360_BATT_CHARGING_BIT) */
+    BT360_PAD_TYPE   padType;
+    uint8_t          switchCounter;
+    uint8_t          switchInitStage; /* Switch Pro init: 0=mode, 1=rumble, 2=LED, 3=done */
+    DWORD            switchInitTick;
+    BOOL             initReportSent;
+    BOOL             descriptorReady;
+    BOOL             ds3LedSent;
+    BOOL             firstReportLogged;
+    char             name[BT360_IPC_NAME_LEN];
 } BT_ACTIVE_PAD;
 
 typedef enum _BT_IPC_CMD_TYPE {
@@ -128,10 +134,19 @@ static DWORD         g_scanPhaseEndTick    = 0;
 static DWORD         g_scanEndTick         = 0;
 static BOOL          g_initialAutoScanDone = FALSE;
 static BOOL          g_pageTimeoutSet      = FALSE;
+static BOOL          g_acceptTimeoutSet    = FALSE;
+static BOOL          g_bleBgScanActive     = FALSE;
+static BOOL          g_bleWlConfigured     = FALSE;
+static BOOL          g_bleUseWhitelist     = FALSE;
+static DWORD         g_bleBgScanNextTick   = 0;
+static BOOL          g_bleConnecting       = FALSE;
+static DWORD         g_bleConnectStartTick = 0;
+static BOOL          g_pendingHciSoftReset = FALSE;
 static DWORD         g_a2dpVolume          = 80u;
 static BT_FAILED_DEV g_failedDevs[BT_FAIL_COOLDOWN_MAX];
 static BT_RNR_ITEM   g_rnrQueue[8];
 static BOOL          g_rnrBusy             = FALSE;
+static uint8_t       g_rnrActiveAddr[6];
 
 /* ============================================================================
  * Persistent Paired Devices Registry (/Hdd1/bt360_paired.bin)
@@ -170,8 +185,12 @@ static BOOL           g_audioManualDisconnect = FALSE;
 static uint8_t        g_prevAudioState        = BT360_AUDIO_STATE_IDLE;
 static DWORD          g_nextAudioAutoConnTick = 0;
 static ULONG          g_audioAutoConnIdx      = 0;
-static BOOL           g_lastIncomingAudioValid = FALSE;
+static BOOL           g_lastIncomingAudioValid  = FALSE;
 static uint8_t        g_lastIncomingAudioAddr[6];
+static hci_con_handle_t g_lastIncomingAudioHandle = HCI_CON_HANDLE_INVALID;
+
+/* HCI_Write_Connection_Accept_Timeout (OGF=0x03, OCF=0x16 -> 0x0C16), param uint16 (0.625 ms units) */
+static const hci_cmd_t bt360_hci_write_conn_accept_timeout = { 0x0C16u, "2" };
 
 static uint32_t paired_calc_checksum(const BT_PAIRED_FILE* f) {
     const uint8_t* p = (const uint8_t*)f->entries;
@@ -416,10 +435,12 @@ static VOID mark_addr_failed(const uint8_t addr[6]) {
 
 /* Forward declarations */
 extern int bt360_hci_watchdog_tick(uint32_t now_ms);
+extern uint8_t bt360_get_le_whitelist_capacity(void);
 static void hci_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* packet, uint16_t size);
 static void sm_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* packet, uint16_t size);
 static void hid_host_event_handler(uint8_t packet_type, uint16_t channel, uint8_t* packet, uint16_t size);
 static void hids_host_event_handler(uint8_t packet_type, uint16_t channel, uint8_t* packet, uint16_t size);
+static void battery_service_event_handler(uint8_t packet_type, uint16_t channel, uint8_t* packet, uint16_t size);
 
 static int str_contains_ci_local(const char* haystack, const char* needle) {
     size_t i, j;
@@ -529,6 +550,7 @@ static BOOL pump_next_rnr(VOID) {
         if (g_rnrQueue[i].pending) {
             g_rnrQueue[i].pending = FALSE;
             g_rnrBusy = TRUE;
+            memcpy(g_rnrActiveAddr, g_rnrQueue[i].bdAddr, 6u);
             gap_remote_name_request(g_rnrQueue[i].bdAddr,
                                     g_rnrQueue[i].pageScanRepMode,
                                     g_rnrQueue[i].clockOffset);
@@ -560,8 +582,22 @@ static BT_ACTIVE_PAD* find_pad_by_addr(const uint8_t addr[6]) {
 
 static BT_ACTIVE_PAD* find_pad_by_con_handle(hci_con_handle_t handle) {
     ULONG i;
+    if (handle == HCI_CON_HANDLE_INVALID) {
+        return NULL;
+    }
     for (i = 0; i < BT360_MAX_VIRTUAL_PADS; i++) {
         if (g_activePads[i].inUse && g_activePads[i].conHandle == handle) {
+            return &g_activePads[i];
+        }
+    }
+    return NULL;
+}
+
+static BT_ACTIVE_PAD* find_pad_by_battery_cid(uint16_t basCid) {
+    ULONG i;
+    if (basCid == 0u) return NULL;
+    for (i = 0; i < BT360_MAX_VIRTUAL_PADS; i++) {
+        if (g_activePads[i].inUse && g_activePads[i].batteryCid == basCid) {
             return &g_activePads[i];
         }
     }
@@ -573,9 +609,11 @@ static BT_ACTIVE_PAD* alloc_active_pad(void) {
     for (i = 0; i < BT360_MAX_VIRTUAL_PADS; i++) {
         if (!g_activePads[i].inUse) {
             memset(&g_activePads[i], 0, sizeof(g_activePads[i]));
-            g_activePads[i].inUse      = TRUE;
-            g_activePads[i].xinputSlot = -1;
-            g_activePads[i].userIndex  = 0xFFu;
+            g_activePads[i].inUse       = TRUE;
+            g_activePads[i].conHandle   = HCI_CON_HANDLE_INVALID;
+            g_activePads[i].xinputSlot  = -1;
+            g_activePads[i].userIndex   = 0xFFu;
+            g_activePads[i].batteryInfo = BT360_BATT_UNKNOWN;
             return &g_activePads[i];
         }
     }
@@ -586,28 +624,28 @@ static VOID free_active_pad(BT_ACTIVE_PAD* pad) {
     if (pad == NULL || !pad->inUse) {
         return;
     }
+    if (pad->batteryCid != 0u) {
+        battery_service_client_disconnect(pad->batteryCid);
+        pad->batteryCid = 0u;
+    }
     if (pad->xinputSlot >= 0) {
         BtXInput_DetachSlot(pad->xinputSlot);
     }
     memset(pad, 0, sizeof(*pad));
-    pad->xinputSlot = -1;
-    pad->userIndex  = 0xFFu;
+    pad->conHandle   = HCI_CON_HANDLE_INVALID;
+    pad->xinputSlot  = -1;
+    pad->userIndex   = 0xFFu;
+    pad->batteryInfo = BT360_BATT_UNKNOWN;
 }
 
-static VOID notify_pad_connected(uint8_t userIndex, BT360_PAD_TYPE padType) {
-    WCHAR msg[96];
-    const char* pName = BtHid_PadTypeName(padType);
-    char  ascii[96];
-    size_t i;
+static VOID notify_pad_connected(uint8_t userIndex, BT360_PAD_TYPE padType, const char* name) {
+    const char* pName = (name != NULL && name[0] != '\0') ? name : BtHid_PadTypeName(padType);
+    BtLang_Notify(BL_PAD_CONNECTED, pName, (unsigned)(userIndex + 1u));
+}
 
-    RtlSnprintf(ascii, sizeof(ascii) - 1u, "BT360: %s connected (Player %u)",
-                pName, (unsigned)(userIndex + 1u));
-    ascii[sizeof(ascii) - 1u] = '\0';
-    for (i = 0; i < 95u && ascii[i]; i++) {
-        msg[i] = (WCHAR)(unsigned char)ascii[i];
-    }
-    msg[i] = L'\0';
-    BtXInput_Notify(msg);
+static VOID notify_pad_disconnected(BT360_PAD_TYPE padType, const char* name) {
+    const char* pName = (name != NULL && name[0] != '\0') ? name : BtHid_PadTypeName(padType);
+    BtLang_Notify(BL_DEV_DISCONNECTED, pName);
 }
 
 static BOOL upsert_discovered(const uint8_t addr[6], uint8_t addrType, int8_t rssi, const char* name, BT360_PAD_TYPE padType, uint8_t deviceClass) {
@@ -655,16 +693,46 @@ static BOOL upsert_discovered(const uint8_t addr[6], uint8_t addrType, int8_t rs
     return isNew;
 }
 
+static VOID stop_ble_bg_scan(VOID) {
+    if (g_bleBgScanActive) {
+        g_bleBgScanActive = FALSE;
+        if (g_btstackWorking) {
+            gap_stop_scan();
+        }
+    }
+}
+
+static BOOL has_unconnected_paired_ble_pad(VOID) {
+    ULONG i;
+    if (!g_pairedLoaded) return FALSE;
+    for (i = 0; i < BT_PAIRED_MAX; i++) {
+        const BT_PAIRED_ENTRY* pe = &g_pairedFile.entries[i];
+        if (pe->inUse &&
+            pe->deviceClass == BT360_DEV_CLASS_GAMEPAD &&
+            pe->addrType != BT360_ADDR_CLASSIC &&
+            find_pad_by_addr(pe->bdAddr) == NULL) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
 static VOID host_stop_scan_internal(VOID) {
+    stop_ble_bg_scan();
     if (!g_scanning) {
         return;
     }
     g_scanning          = FALSE;
     g_autoConnectOnScan = FALSE;
     if (g_btstackWorking) {
-        gap_inquiry_stop();
-        gap_stop_scan();
-        gap_discoverable_control(1);
+        if (g_scanPhase == SCAN_PHASE_BLE) {
+            gap_stop_scan();
+        } else {
+            gap_inquiry_stop();
+        }
+        /* Keep Page Scan always active; only keep Inquiry Scan on when nothing is paired yet */
+        gap_connectable_control(1);
+        gap_discoverable_control((paired_db_count() == 0u) ? 1 : 0);
     }
     BtLog_Printf("BT360: Escaneo detenido.");
 }
@@ -699,6 +767,22 @@ static VOID host_start_scan_internal(DWORD durationSec, BOOL autoConnect) {
         KfReleaseSpinLock(&g_ipcLock, oldIrql);
     }
 
+    /* Clear any stuck BLE connect & failure cooldowns so disconnected/retried controllers always appear! */
+    stop_ble_bg_scan();
+    gap_connect_cancel();
+    g_bleConnecting = FALSE;
+    {
+        ULONG k;
+        for (k = 0; k < BT360_MAX_VIRTUAL_PADS; k++) {
+            if (g_activePads[k].inUse && g_activePads[k].isBle &&
+                g_activePads[k].conHandle == HCI_CON_HANDLE_INVALID &&
+                g_activePads[k].xinputSlot < 0) {
+                free_active_pad(&g_activePads[k]);
+            }
+        }
+    }
+    memset(g_failedDevs, 0, sizeof(g_failedDevs));
+
     g_scanning          = TRUE;
     g_autoConnectOnScan = autoConnect;
     g_resumeScanOnFail  = autoConnect;
@@ -707,17 +791,17 @@ static VOID host_start_scan_internal(DWORD durationSec, BOOL autoConnect) {
     g_bleDiagCount      = 0;
     memset(g_rnrQueue, 0, sizeof(g_rnrQueue));
     g_scanEndTick       = GetTickCount() + durationSec * 1000u;
-    g_scanPhaseEndTick  = GetTickCount() + 13500u;
+    g_scanPhaseEndTick  = GetTickCount() + 6000u;
 
-    /* Pause local discoverable scan so CSR8510 single-radio dedicates 100% RF to Classic GIAC Inquiry! */
+    /* Pause local discoverable scan so CSR8510 runs fast 5.1s Classic GIAC -> 5s BLE alternating phases! */
     gap_discoverable_control(0);
     gap_stop_scan();
     gap_inquiry_set_lap(0x9E8B33u);
-    gap_inquiry_start(10u); /* ~12.8 s pure Classic GIAC Inquiry (matches Windows/Android standard) */
+    gap_inquiry_start(4u); /* ~5.12 s Classic GIAC -> then 5 s BLE so BOTH audio & Xbox BLE appear fast! */
 
-    BtLog_Printf("BT360: Escaneo Classic GIAC(12.8s) + BLE(8s) iniciado (%lu s, autoConnect=%d).",
+    BtLog_Printf("BT360: Escaneo rapido Classic(5s) + BLE(5s) iniciado (%lu s, autoConnect=%d).",
                  (unsigned long)durationSec, (int)autoConnect);
-    BtXInput_Notify(L"BT360: Scanning for controllers & BT audio...");
+    BtLang_Notify(BL_SCANNING);
 }
 
 static VOID host_connect_device_internal(const uint8_t addr[6], uint8_t addrType, const char* name, BT360_PAD_TYPE padType) {
@@ -756,14 +840,23 @@ static VOID host_connect_device_internal(const uint8_t addr[6], uint8_t addrType
             free_active_pad(pad);
         }
     } else {
+        stop_ble_bg_scan();
+        if (g_bleConnecting) {
+            gap_connect_cancel();
+            g_bleConnecting = FALSE;
+        }
         pad->isBle    = TRUE;
         pad->addrType = (addrType == BT360_ADDR_LE_RANDOM) ? BD_ADDR_TYPE_LE_RANDOM : BD_ADDR_TYPE_LE_PUBLIC;
         BtLog_Printf("BT360: Conectando BLE HOGP a %02X:%02X:%02X:%02X:%02X:%02X (%s)...",
                      addr[0], addr[1], addr[2], addr[3], addr[4], addr[5],
                      BtHid_PadTypeName(pad->padType));
+        g_bleConnecting       = TRUE;
+        g_bleConnectStartTick = GetTickCount();
         st = gap_connect(pad->bdAddr, pad->addrType);
         if (st != ERROR_CODE_SUCCESS) {
             BtLog_Printf("BT360: gap_connect(BLE) fallo status=0x%02X", (unsigned)st);
+            g_bleConnecting     = FALSE;
+            g_bleBgScanNextTick = GetTickCount() + 3000u;
             free_active_pad(pad);
         }
     }
@@ -787,7 +880,9 @@ static VOID send_classic_pad_init(BT_ACTIVE_PAD* pad) {
         uint8_t modeArg = 0x30u;
         uint16_t len = BtHid_BuildSwitchProSubcmd(g_outReportBuf, sizeof(g_outReportBuf),
                                                   pad->switchCounter++, 0x03u, &modeArg, 1u);
-        pad->initReportSent = TRUE;
+        pad->initReportSent  = TRUE;
+        pad->switchInitStage = 1u; /* Stage 1: next send 0x48 0x01 (Enable Vibration) */
+        pad->switchInitTick  = GetTickCount() + 80u;
         if (len > 1u) {
             BtLog_Printf("BT360: Switch Pro -> enviando subcomando 0x03 0x30 (Full Mode 60Hz)...");
             hid_host_send_report(pad->hidCid, g_outReportBuf[0], &g_outReportBuf[1], (uint8_t)(len - 1u));
@@ -845,7 +940,10 @@ static void hid_host_event_handler(uint8_t packet_type, uint16_t channel, uint8_
             if (pad != NULL) {
                 pad->hidCid = cid;
                 hid_host_accept_connection(cid, HID_PROTOCOL_MODE_REPORT);
-                gap_remote_name_request(addr, 0, 0);
+                /* Avoid colliding RNR command during reconnect if paired name is already known! */
+                if (pad->name[0] == '\0') {
+                    gap_remote_name_request(addr, 0, 0);
+                }
             } else {
                 hid_host_decline_connection(cid);
             }
@@ -869,16 +967,24 @@ static void hid_host_event_handler(uint8_t packet_type, uint16_t channel, uint8_
                     if ((int32_t)(g_scanEndTick - now) > 3000) {
                         DWORD remSec = (g_scanEndTick - now) / 1000u;
                         BtLog_Printf("BT360: Reanudando escaneo (%lu s restantes) tras fallo...", (unsigned long)remSec);
+                        stop_ble_bg_scan();
                         g_scanning          = TRUE;
                         g_autoConnectOnScan = TRUE;
-                        gap_inquiry_start(8u);
-                        gap_start_scan();
+                        g_scanPhase         = SCAN_PHASE_GIAC;
+                        g_scanPhaseEndTick  = now + 6000u;
+                        gap_discoverable_control(0);
+                        gap_inquiry_set_lap(0x9E8B33u);
+                        gap_inquiry_start(4u);
                     }
                 }
                 break;
             }
 
             if (pad != NULL) {
+                /* DualShock 4 never uses BLE HOGP; auto-upgrade misclassified paired Xbox BLE pads */
+                if (pad->isBle && (pad->padType == BT_PAD_DS4 || pad->padType == BT_PAD_GENERIC_HID || pad->padType == BT_PAD_UNKNOWN)) {
+                    pad->padType = BT_PAD_XBOX_BLE;
+                }
                 g_resumeScanOnFail = FALSE;
                 pad->xinputSlot = BtXInput_AttachSlot(&pad->userIndex);
                 if (pad->xinputSlot >= 0) {
@@ -892,7 +998,7 @@ static void hid_host_event_handler(uint8_t packet_type, uint16_t channel, uint8_
                     gap_remote_name_request(pad->bdAddr, 0, 0);
                 }
                 if (pad->xinputSlot >= 0) {
-                    notify_pad_connected(pad->userIndex, pad->padType);
+                    notify_pad_connected(pad->userIndex, pad->padType, pad->name);
                 }
                 paired_db_upsert(pad->bdAddr, BT360_ADDR_CLASSIC, BT360_DEV_CLASS_GAMEPAD,
                                  (uint8_t)pad->padType, pad->name);
@@ -941,13 +1047,26 @@ static void hid_host_event_handler(uint8_t packet_type, uint16_t channel, uint8_
             BtLog_Printf("HID: GET_REPORT_RESPONSE cid=%u status=%u",
                          (unsigned)cid,
                          (unsigned)hid_subevent_get_report_response_get_handshake_status(packet));
-            if (pad != NULL && pad->padType == BT_PAD_DS4 && !pad->ds3LedSent) {
-                uint16_t len = BtHid_BuildDs4Rumble(g_outReportBuf, sizeof(g_outReportBuf), 0u, 0u);
-                pad->ds3LedSent = TRUE;
-                if (len > 1u) {
-                    BtLog_Printf("BT360: DualShock 4 -> encendiendo barra LED verde Xbox (Output 0x11)...");
-                    hid_host_send_report(pad->hidCid, g_outReportBuf[0],
-                                         &g_outReportBuf[1], (uint8_t)(len - 1u));
+            if (pad != NULL && !pad->ds3LedSent) {
+                uint8_t pIdx = (pad->userIndex < 4u) ? pad->userIndex : 0u;
+                if (pad->padType == BT_PAD_DS4) {
+                    uint16_t len = BtHid_BuildDs4Rumble(g_outReportBuf, sizeof(g_outReportBuf), pIdx, 0u, 0u);
+                    pad->ds3LedSent = TRUE;
+                    if (len > 1u) {
+                        BtLog_Printf("BT360: DualShock 4 -> LED Jugador %u + tasa 125Hz (Output 0x11).",
+                                     (unsigned)(pIdx + 1u));
+                        hid_host_send_report(pad->hidCid, g_outReportBuf[0],
+                                             &g_outReportBuf[1], (uint8_t)(len - 1u));
+                    }
+                } else if (pad->padType == BT_PAD_DUALSENSE) {
+                    uint16_t len = BtHid_BuildDualSenseRumble(g_outReportBuf, sizeof(g_outReportBuf), pIdx, 0u, 0u);
+                    pad->ds3LedSent = TRUE;
+                    if (len > 1u) {
+                        BtLog_Printf("BT360: DualSense -> LEDs + indicador Jugador %u (Output 0x31).",
+                                     (unsigned)(pIdx + 1u));
+                        hid_host_send_report(pad->hidCid, g_outReportBuf[0],
+                                             &g_outReportBuf[1], (uint8_t)(len - 1u));
+                    }
                 }
             }
             break;
@@ -979,10 +1098,13 @@ static void hid_host_event_handler(uint8_t packet_type, uint16_t channel, uint8_
             cid = hid_subevent_connection_closed_get_hid_cid(packet);
             pad = find_pad_by_cid(cid, FALSE);
             if (pad != NULL) {
+                char           padName[BT360_IPC_NAME_LEN];
+                BT360_PAD_TYPE padType = pad->padType;
+                memcpy(padName, pad->name, sizeof(padName));
                 BtLog_Printf("HID: Mando desconectado cid=%u (%s)",
-                             (unsigned)cid, BtHid_PadTypeName(pad->padType));
+                             (unsigned)cid, BtHid_PadTypeName(padType));
                 free_active_pad(pad);
-                BtXInput_Notify(L"BT360: Bluetooth controller disconnected");
+                notify_pad_disconnected(padType, padName);
             }
             break;
         }
@@ -1036,6 +1158,11 @@ static void hid_host_event_handler(uint8_t packet_type, uint16_t channel, uint8_
                 }
 
                 if (BtHid_ParseReport(pad->padType, report, reportLen, desc, descLen, &gp, &guide)) {
+                    uint8_t batt = BtHid_ExtractBattery(pad->padType, report, reportLen);
+                    if (batt != BT360_BATT_UNKNOWN && batt != pad->batteryInfo) {
+                        pad->batteryInfo = batt;
+                        BtXInput_SetSlotBattery(pad->xinputSlot, batt);
+                    }
                     BtXInput_UpdateState(pad->xinputSlot, &gp, guide);
                 }
             }
@@ -1044,6 +1171,43 @@ static void hid_host_event_handler(uint8_t packet_type, uint16_t channel, uint8_
 
         default:
             break;
+    }
+}
+
+static void battery_service_event_handler(uint8_t packet_type, uint16_t channel, uint8_t* packet, uint16_t size) {
+    uint8_t  subevent;
+    uint16_t basCid;
+    BT_ACTIVE_PAD* pad;
+    (void)channel;
+    (void)size;
+
+    if (packet_type != HCI_EVENT_PACKET || hci_event_packet_get_type(packet) != HCI_EVENT_GATTSERVICE_META) {
+        return;
+    }
+
+    subevent = hci_event_gattservice_meta_get_subevent_code(packet);
+    if (subevent == GATTSERVICE_SUBEVENT_BATTERY_SERVICE_CONNECTED) {
+        uint8_t status = gattservice_subevent_battery_service_connected_get_status(packet);
+        basCid = gattservice_subevent_battery_service_connected_get_bas_cid(packet);
+        pad = find_pad_by_battery_cid(basCid);
+        if (status != ERROR_CODE_SUCCESS && pad != NULL) {
+            pad->batteryCid = 0u;
+        }
+    } else if (subevent == GATTSERVICE_SUBEVENT_BATTERY_SERVICE_LEVEL) {
+        uint8_t attStatus = gattservice_subevent_battery_service_level_get_att_status(packet);
+        uint8_t level     = gattservice_subevent_battery_service_level_get_level(packet);
+        basCid = gattservice_subevent_battery_service_level_get_bas_cid(packet);
+        pad = find_pad_by_battery_cid(basCid);
+        if (pad != NULL && attStatus == ATT_ERROR_SUCCESS && level <= 100u) {
+            if (pad->batteryInfo != level) {
+                pad->batteryInfo = level;
+                if (pad->xinputSlot >= 0) {
+                    BtXInput_SetSlotBattery(pad->xinputSlot, level);
+                }
+                BtLog_Printf("BAS BLE: Bateria '%s' -> %u%%",
+                             pad->name[0] ? pad->name : "Mando BLE", (unsigned)level);
+            }
+        }
     }
 }
 
@@ -1078,6 +1242,10 @@ static void hids_host_event_handler(uint8_t packet_type, uint16_t channel, uint8
             }
 
             if (pad != NULL) {
+                /* DualShock 4 never uses BLE HOGP; auto-upgrade misclassified paired Xbox BLE pads */
+                if (pad->isBle && (pad->padType == BT_PAD_DS4 || pad->padType == BT_PAD_GENERIC_HID || pad->padType == BT_PAD_UNKNOWN)) {
+                    pad->padType = BT_PAD_XBOX_BLE;
+                }
                 g_resumeScanOnFail = FALSE;
                 pad->xinputSlot = BtXInput_AttachSlot(&pad->userIndex);
                 if (pad->xinputSlot >= 0) {
@@ -1090,11 +1258,20 @@ static void hids_host_event_handler(uint8_t packet_type, uint16_t channel, uint8
                              BtHid_PadTypeName(pad->padType),
                              (unsigned)hidsCid, (unsigned)(pad->userIndex + 1u));
                 if (pad->xinputSlot >= 0) {
-                    notify_pad_connected(pad->userIndex, pad->padType);
+                    notify_pad_connected(pad->userIndex, pad->padType, pad->name);
                 }
                 paired_db_upsert(pad->bdAddr,
                                  (pad->addrType == BD_ADDR_TYPE_LE_RANDOM) ? BT360_ADDR_LE_RANDOM : BT360_ADDR_LE_PUBLIC,
                                  BT360_DEV_CLASS_GAMEPAD, (uint8_t)pad->padType, pad->name);
+                g_bleWlConfigured = FALSE; /* Refresh BLE hardware whitelist after new paired controller */
+                /* Sequentially connect BLE Battery Service (0x180F) now that HIDS GATT discovery finished! */
+                if (pad->conHandle != HCI_CON_HANDLE_INVALID && pad->batteryCid == 0u) {
+                    uint8_t bst = battery_service_client_connect(pad->conHandle, battery_service_event_handler,
+                                                                 60000u, &pad->batteryCid);
+                    if (bst != ERROR_CODE_SUCCESS) {
+                        pad->batteryCid = 0u;
+                    }
+                }
             }
             break;
         }
@@ -1128,6 +1305,11 @@ static void hids_host_event_handler(uint8_t packet_type, uint16_t channel, uint8
                 }
 
                 if (BtHid_ParseReport(pad->padType, report, reportLen, desc, descLen, &gp, &guide)) {
+                    uint8_t batt = BtHid_ExtractBattery(pad->padType, report, reportLen);
+                    if (batt != BT360_BATT_UNKNOWN && batt != pad->batteryInfo) {
+                        pad->batteryInfo = batt;
+                        BtXInput_SetSlotBattery(pad->xinputSlot, batt);
+                    }
                     BtXInput_UpdateState(pad->xinputSlot, &gp, guide);
                 }
             }
@@ -1170,8 +1352,10 @@ static void sm_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* pa
             BtLog_Printf("BLE SM: %s handle=0x%04X status=0x%02X",
                          (event == SM_EVENT_PAIRING_COMPLETE) ? "Pairing" : "Reencryption",
                          (unsigned)handle, (unsigned)status);
-            if (pad != NULL && pad->isBle && status == ERROR_CODE_PIN_OR_KEY_MISSING && pad->hidCid == 0) {
-                BtLog_Printf("BLE SM: Llave obsoleta (0x06) -> borrando bonding y re-emparejando...");
+            if (pad != NULL && pad->isBle &&
+                (status == ERROR_CODE_PIN_OR_KEY_MISSING || status == ERROR_CODE_AUTHENTICATION_FAILURE) &&
+                pad->hidCid == 0) {
+                BtLog_Printf("BLE SM: Llave obsoleta (0x%02X) -> borrando bonding y re-emparejando...", (unsigned)status);
                 gap_delete_bonding(pad->addrType, pad->bdAddr);
                 sm_request_pairing(handle);
                 break;
@@ -1182,6 +1366,11 @@ static void sm_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* pa
                 if (st != ERROR_CODE_SUCCESS) {
                     BtLog_Printf("BLE SM: hids_host_connect fallo 0x%02X", (unsigned)st);
                 }
+            } else if (pad != NULL && pad->isBle && status != ERROR_CODE_SUCCESS && pad->hidCid == 0) {
+                BtLog_Printf("BLE SM: Error SM status=0x%02X -> cerrando enlace limpio.", (unsigned)status);
+                gap_disconnect(handle);
+                free_active_pad(pad);
+                g_bleBgScanNextTick = GetTickCount() + 3000u;
             }
             break;
         }
@@ -1218,10 +1407,12 @@ static void hci_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* p
                              g_localBdAddr[3], g_localBdAddr[4], g_localBdAddr[5]);
                 BtLog_Printf("============================================================");
 
-                BtXInput_Notify(L"BT360: Bluetooth dongle ready");
-                g_pageTimeoutSet = FALSE; /* Applied safely in TickPassive once HCI command slot is free */
+                BtLang_Notify(BL_ADAPTER_READY);
+                g_pageTimeoutSet    = FALSE; /* Applied safely in TickPassive once HCI command slot is free */
+                g_acceptTimeoutSet  = FALSE;
+                g_bleWlConfigured   = FALSE;
 
-                /* Only run initial boot scan if NO devices are paired yet; otherwise stay immediately connectable! */
+                /* Only run initial boot scan if NO devices are paired yet; otherwise use pure Interlaced Page Scan! */
                 if (!g_initialAutoScanDone) {
                     g_initialAutoScanDone = TRUE;
                     if (paired_db_count() == 0u) {
@@ -1229,13 +1420,27 @@ static void hci_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* p
                         host_start_scan_internal(30u, TRUE);
                     } else {
                         gap_connectable_control(1);
-                        gap_discoverable_control(1);
-                        BtLog_Printf("BT360: %lu dispositivos guardados -> modo conectable/reconexion inmediata activo.",
+                        gap_discoverable_control(0);
+                        BtLog_Printf("BT360: %lu dispositivos guardados -> Page Scan entrelazado + BLE auto-reconexion activos.",
                                      (unsigned long)paired_db_count());
                     }
+                } else {
+                    gap_connectable_control(1);
+                    gap_discoverable_control((paired_db_count() == 0u) ? 1 : 0);
                 }
             } else if (state == HCI_STATE_OFF) {
-                g_btstackWorking = FALSE;
+                g_btstackWorking   = FALSE;
+                g_bleBgScanActive  = FALSE;
+                g_bleConnecting    = FALSE;
+                /* A query in flight never completes once the controller is off: SDP would stay busy forever
+                 * and block every queued audio switch (BtAudio waits for sdp_client_ready()). */
+                sdp_client_deinit();
+                if (g_pendingHciSoftReset) {
+                    g_pendingHciSoftReset = FALSE;
+                    g_btstackPoweredOn    = TRUE;
+                    BtLog_Printf("HCI WATCHDOG: Re-encendiendo controlador (HCI_POWER_ON)...");
+                    hci_power_control(HCI_POWER_ON);
+                }
             }
             break;
         }
@@ -1307,10 +1512,11 @@ static void hci_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* p
                 DWORD now = GetTickCount();
                 if ((int32_t)(g_scanEndTick - now) > 1500) {
                     g_scanPhase        = SCAN_PHASE_BLE;
-                    g_scanPhaseEndTick = now + 8000u;
-                    BtLog_Printf("SCAN: Fase Classic GIAC terminada -> iniciando fase BLE 100%% + RNR (8 s)...");
-                    gap_set_scan_duplicate_filter(false);
-                    gap_set_scan_params(1, 0x0060, 0x0060, 0);
+                    g_scanPhaseEndTick = now + 5000u;
+                    BtLog_Printf("SCAN: Fase Classic terminada -> iniciando fase BLE 30%% dup-filter (5 s)...");
+                    /* Duplicate filter + 30% duty cycle (100ms interval, 30ms window) prevents USB watchdog resets on CSR8510 REV_8891 clones */
+                    gap_set_scan_duplicate_filter(true);
+                    gap_set_scan_params(1, 0x00A0, 0x0030, 0);
                     gap_start_scan();
                     pump_next_rnr();
                 }
@@ -1340,6 +1546,25 @@ static void hci_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* p
             dataLen  = gap_event_advertising_report_get_data_length(packet);
             data     = gap_event_advertising_report_get_data(packet);
             memset(name, 0, sizeof(name));
+
+            /* Background passive BLE auto-reconnect: connect immediately when a paired Xbox/BLE pad powers on! */
+            if (!g_scanning) {
+                if (g_bleBgScanActive && !g_bleConnecting) {
+                    const BT_PAIRED_ENTRY* pe = paired_db_find(addr);
+                    if (pe != NULL &&
+                        pe->deviceClass == BT360_DEV_CLASS_GAMEPAD &&
+                        pe->addrType != BT360_ADDR_CLASSIC &&
+                        find_pad_by_addr(addr) == NULL) {
+                        uint8_t connAddrType = (addrType == BD_ADDR_TYPE_LE_RANDOM)
+                                                 ? BT360_ADDR_LE_RANDOM
+                                                 : BT360_ADDR_LE_PUBLIC;
+                        BtLog_Printf("AUTO-RECONNECT BLE: Mando emparejado '%s' (%02X:%02X:%02X:%02X:%02X:%02X) detectado -> conectando!",
+                                     pe->name, addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]);
+                        host_connect_device_internal(addr, connAddrType, pe->name, (BT360_PAD_TYPE)pe->padType);
+                    }
+                }
+                break;
+            }
 
             for (ad_iterator_init(&ctx, dataLen, data); ad_iterator_has_more(&ctx); ad_iterator_next(&ctx)) {
                 uint8_t adType = ad_iterator_get_data_type(&ctx);
@@ -1442,14 +1667,15 @@ static void hci_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* p
                 BOOL brEdrSupported = (!hasFlags || ((adFlags & 0x04u) == 0u)) ? TRUE : FALSE;
                 BOOL looksLikeAudio = (hasAudioUuid || isAudioApp || is_audio_name(name)) ? TRUE : FALSE;
                 const char* finalName = (name[0] != '\0') ? name : mfgAudioLabel;
-                /* Show dual-mode speakers/headphones AND any named BLE device during manual scan! */
-                if (looksLikeAudio || (name[0] != '\0' && (brEdrSupported || addrType == BD_ADDR_TYPE_LE_PUBLIC || !g_autoConnectOnScan))) {
-                    uint8_t ipcType = (addrType == BD_ADDR_TYPE_LE_PUBLIC || brEdrSupported)
-                                        ? BT360_ADDR_CLASSIC
-                                        : BT360_ADDR_LE_RANDOM;
-                    BOOL isNew = upsert_discovered(addr, ipcType, rssi, finalName, BT_PAD_UNKNOWN, BT360_DEV_CLASS_AUDIO);
+                /*
+                 * NEVER list random BLE addresses (type=1, e.g. Apple Proximity "AirPods/Beats" beacons)
+                 * or non-audio BLE peripherals (e.g. keyboards/powerbanks like kLPB5000Qi) as A2DP audio!
+                 * Require explicit audio UUID, audio appearance, or audio device name.
+                 */
+                if (addrType == BD_ADDR_TYPE_LE_PUBLIC && brEdrSupported && looksLikeAudio) {
+                    BOOL isNew = upsert_discovered(addr, BT360_ADDR_CLASSIC, rssi, finalName, BT_PAD_UNKNOWN, BT360_DEV_CLASS_AUDIO);
                     if (isNew) {
-                        BtLog_Printf("SCAN BLE [AUDIO]: %02X:%02X:%02X:%02X:%02X:%02X type=%u flags=0x%02X RSSI=%d '%s'",
+                        BtLog_Printf("SCAN BLE [AUDIO PUBLIC]: %02X:%02X:%02X:%02X:%02X:%02X type=%u flags=0x%02X RSSI=%d '%s'",
                                      addr[0], addr[1], addr[2], addr[3], addr[4], addr[5],
                                      (unsigned)addrType, (unsigned)adFlags, (int)rssi, finalName ? finalName : "");
                     }
@@ -1458,15 +1684,32 @@ static void hci_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* p
             break;
         }
 
+        case HCI_EVENT_CONNECTION_REQUEST: {
+            bd_addr_t addr;
+            const BT_PAIRED_ENTRY* pe;
+            reverse_bd_addr(&packet[2], addr);
+            pe = paired_db_find(addr);
+            if (pe != NULL && pe->deviceClass == BT360_DEV_CLASS_AUDIO) {
+                /* Incoming headset power-on: stop BLE scan & defer outgoing audio timer to prevent collisions! */
+                stop_ble_bg_scan();
+                if (BtAudio_GetState() == BT360_AUDIO_STATE_IDLE) {
+                    g_nextAudioAutoConnTick = GetTickCount() + 12000u;
+                }
+            }
+            break;
+        }
+
         case HCI_EVENT_CONNECTION_COMPLETE: {
             uint8_t status = hci_event_connection_complete_get_status(packet);
+            hci_con_handle_t handle = hci_event_connection_complete_get_connection_handle(packet);
             bd_addr_t addr;
             hci_event_connection_complete_get_bd_addr(packet, addr);
             if (status == ERROR_CODE_SUCCESS) {
                 const BT_PAIRED_ENTRY* pe = paired_db_find(addr);
                 if (pe != NULL && pe->deviceClass == BT360_DEV_CLASS_AUDIO) {
                     memcpy(g_lastIncomingAudioAddr, addr, 6u);
-                    g_lastIncomingAudioValid = TRUE;
+                    g_lastIncomingAudioHandle = handle;
+                    g_lastIncomingAudioValid  = TRUE;
                 }
             }
             break;
@@ -1508,9 +1751,10 @@ static void hci_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* p
                     pad->name[nl] = '\0';
                     pad->padType = BtHid_DetectPadType(pad->name, 0, 0, pad->isBle);
                     if (pad->xinputSlot >= 0) {
+                        uint8_t dbAddrType = !pad->isBle ? BT360_ADDR_CLASSIC
+                                           : ((pad->addrType == BD_ADDR_TYPE_LE_RANDOM) ? BT360_ADDR_LE_RANDOM : BT360_ADDR_LE_PUBLIC);
                         BtXInput_SetSlotMeta(pad->xinputSlot, pad->bdAddr, FALSE, (uint8_t)pad->padType, pad->name);
-                        paired_db_upsert(pad->bdAddr,
-                                         pad->isBle ? BT360_ADDR_LE_PUBLIC : BT360_ADDR_CLASSIC,
+                        paired_db_upsert(pad->bdAddr, dbAddrType,
                                          BT360_DEV_CLASS_GAMEPAD, (uint8_t)pad->padType, pad->name);
                     }
                     /* ONLY send Classic HID init (DS3 0xF4 / DS4 0x02 / Switch 0x03) AFTER SDP/Descriptor is ready! */
@@ -1532,6 +1776,7 @@ static void hci_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* p
                 hci_con_handle_t handle = hci_subevent_le_connection_complete_get_connection_handle(packet);
                 BT_ACTIVE_PAD* pad;
                 hci_subevent_le_connection_complete_get_peer_address(packet, addr);
+                g_bleConnecting = FALSE;
                 pad = find_pad_by_addr(addr);
                 if (status == ERROR_CODE_SUCCESS && pad != NULL) {
                     pad->conHandle = handle;
@@ -1540,6 +1785,7 @@ static void hci_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* p
                 } else if (pad != NULL) {
                     BtLog_Printf("BLE: Conexion fallo status=0x%02X", (unsigned)status);
                     free_active_pad(pad);
+                    g_bleBgScanNextTick = GetTickCount() + 3000u;
                 }
             }
             break;
@@ -1549,13 +1795,23 @@ static void hci_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* p
             hci_con_handle_t handle = hci_event_disconnection_complete_get_connection_handle(packet);
             BT_ACTIVE_PAD* pad = find_pad_by_con_handle(handle);
             if (pad != NULL && pad->isBle) {
-                BtLog_Printf("BLE: Mando desconectado handle=0x%04X", (unsigned)handle);
+                char           padName[BT360_IPC_NAME_LEN];
+                BT360_PAD_TYPE padType = pad->padType;
+                memcpy(padName, pad->name, sizeof(padName));
+                BtLog_Printf("BLE: Mando desconectado handle=0x%04X ('%s')", (unsigned)handle, padName);
+                BtLog_FlushToDisk();
                 free_active_pad(pad);
-                BtXInput_Notify(L"BT360: BLE controller disconnected");
+                notify_pad_disconnected(padType, padName);
+                BtLog_Printf("BLE: Desconexion procesada OK (handle=0x%04X).", (unsigned)handle);
+                BtLog_FlushToDisk();
+                g_bleBgScanNextTick = GetTickCount() + 2000u;
             }
-            if (g_lastIncomingAudioValid && BtAudio_GetState() == BT360_AUDIO_STATE_IDLE && !g_audioManualDisconnect) {
+            if (g_lastIncomingAudioValid && handle == g_lastIncomingAudioHandle &&
+                BtAudio_GetState() == BT360_AUDIO_STATE_IDLE && !g_audioManualDisconnect &&
+                (int32_t)(GetTickCount() - g_nextAudioAutoConnTick) >= 0) {
                 ULONG k;
-                g_lastIncomingAudioValid = FALSE;
+                g_lastIncomingAudioValid  = FALSE;
+                g_lastIncomingAudioHandle = HCI_CON_HANDLE_INVALID;
                 for (k = 0; k < BT_PAIRED_MAX; k++) {
                     if (g_pairedFile.entries[k].inUse &&
                         g_pairedFile.entries[k].deviceClass == BT360_DEV_CLASS_AUDIO &&
@@ -1603,21 +1859,29 @@ static VOID start_btstack_once(VOID) {
         /* Phase 3: A2DP Source + SDP Server + SBC Encoder + Kernel MEC Audio Capture */
         BtAudio_Init();
 
-        /* BLE Security Manager + GATT Client + HIDS Host (Xbox One S / Series X|S HOGP) */
+        /* BLE Security Manager + GATT Client + HIDS Host + Battery Service Client */
         sm_init();
         sm_set_io_capabilities(IO_CAPABILITY_NO_INPUT_NO_OUTPUT);
         sm_set_authentication_requirements(SM_AUTHREQ_BONDING);
         gatt_client_init();
         hids_host_init(g_hidsDescriptorStorage, sizeof(g_hidsDescriptorStorage));
+        battery_service_client_init();
 
-        /* GAP settings: INQUIRY_MODE_RSSI_AND_EIR (mode 2 = 257 B EIR packets, now safely fitting in evtAsm[320]!) */
+        /* GAP + BlueRetro-grade CSR8510 Piconet Master / Link Policy / BLE Stability settings */
         hci_set_inquiry_mode(INQUIRY_MODE_RSSI_AND_EIR);
-        gap_set_local_name("Xbox360-BT360");
+        hci_set_master_slave_policy(0);                  /* Xbox ALWAYS Master (no broken scatternets!) */
+        gap_set_allow_role_switch(true);
+        gap_set_default_link_policy_settings(0x0001u);   /* Role Switch ON, Sniff OFF (zero A2DP jitter) */
+        gap_set_page_scan_type(PAGE_SCAN_MODE_INTERLACED);
+        gap_set_page_scan_activity(0x0200u, 0x0012u);    /* 320ms/11.25ms Interlaced (fast wake, 3.5% airtime) */
+        gap_set_link_supervision_timeout(0x0C80u);       /* 2.0 s Classic drop detection */
+        gap_set_connection_parameters(0x0060u, 0x0030u, 0x0008u, 0x000Cu, 0u, 0x012Cu, 0u, 0u); /* BLE 10-15ms, latency=0, timeout=3000ms! */
+        gap_set_local_name("Blue360");
         gap_set_class_of_device(0x200508u);
         gap_set_bondable_mode(1);
         gap_ssp_set_io_capability(SSP_IO_CAPABILITY_NO_INPUT_NO_OUTPUT);
         gap_ssp_set_auto_accept(1);
-        gap_discoverable_control(1);
+        gap_discoverable_control((paired_db_count() == 0u) ? 1 : 0);
         gap_connectable_control(1);
 
         g_hciEventCb.callback = hci_packet_handler;
@@ -1687,7 +1951,10 @@ static VOID pump_ipc_commands(VOID) {
                 }
                 host_stop_scan_internal();
                 if (isAudio) {
-                    g_audioManualDisconnect = FALSE;
+                    g_audioManualDisconnect   = FALSE;
+                    g_lastIncomingAudioValid  = FALSE;
+                    g_lastIncomingAudioHandle = HCI_CON_HANDLE_INVALID;
+                    g_nextAudioAutoConnTick   = GetTickCount() + 45000u; /* Pause auto-reconnect while switching audio */
                     BtAudio_Connect(cmd.bdAddr, devName);
                 } else {
                     host_connect_device_internal(cmd.bdAddr, cmd.addrType, devName[0] ? devName : NULL, BT_PAD_UNKNOWN);
@@ -1711,24 +1978,43 @@ static VOID pump_ipc_commands(VOID) {
                     if (pe != NULL) memcpy(devName, pe->name, BT360_IPC_NAME_LEN);
                 }
                 host_stop_scan_internal();
-                g_audioManualDisconnect = FALSE;
+                g_audioManualDisconnect   = FALSE;
+                g_lastIncomingAudioValid  = FALSE;
+                g_lastIncomingAudioHandle = HCI_CON_HANDLE_INVALID;
+                g_nextAudioAutoConnTick   = GetTickCount() + 45000u; /* Pause auto-reconnect while switching audio */
                 BtAudio_Connect(cmd.bdAddr, devName);
                 break;
             }
             case IPC_CMD_DISCONNECT_AUDIO:
-                g_audioManualDisconnect = TRUE;
+                g_audioManualDisconnect   = TRUE;
+                g_lastIncomingAudioValid  = FALSE;
+                g_lastIncomingAudioHandle = HCI_CON_HANDLE_INVALID;
                 BtAudio_Disconnect();
                 break;
             case IPC_CMD_DISCONNECT: {
                 BT_ACTIVE_PAD* pad = find_pad_by_addr(cmd.bdAddr);
+                BT360_IPC_AUDIO_STATUS ast;
                 if (pad != NULL) {
                     if (pad->isBle) {
                         if (pad->hidCid) hids_host_disconnect(pad->hidCid);
-                        if (pad->conHandle) gap_disconnect(pad->conHandle);
+                        if (pad->conHandle != HCI_CON_HANDLE_INVALID) {
+                            gap_disconnect(pad->conHandle);
+                        } else {
+                            gap_connect_cancel();
+                            g_bleConnecting = FALSE;
+                        }
+                        g_bleBgScanNextTick = GetTickCount() + 30000u; /* Respect manual disconnect / Guide-hold power-off: pad keeps advertising ~20s */
                     } else if (pad->hidCid) {
                         hid_host_disconnect(pad->hidCid);
                     }
                     free_active_pad(pad);
+                }
+                BtAudio_GetStatus(&ast);
+                if (ast.state != BT360_AUDIO_STATE_IDLE && memcmp(ast.bdAddr, cmd.bdAddr, 6u) == 0) {
+                    g_audioManualDisconnect   = TRUE;
+                    g_lastIncomingAudioValid  = FALSE;
+                    g_lastIncomingAudioHandle = HCI_CON_HANDLE_INVALID;
+                    BtAudio_Disconnect();
                 }
                 break;
             }
@@ -1738,12 +2024,20 @@ static VOID pump_ipc_commands(VOID) {
                 if (pad != NULL) {
                     if (pad->isBle) {
                         if (pad->hidCid) hids_host_disconnect(pad->hidCid);
-                        if (pad->conHandle) gap_disconnect(pad->conHandle);
+                        if (pad->conHandle != HCI_CON_HANDLE_INVALID) {
+                            gap_disconnect(pad->conHandle);
+                        } else {
+                            gap_connect_cancel();
+                            g_bleConnecting = FALSE;
+                        }
                     } else if (pad->hidCid) {
                         hid_host_disconnect(pad->hidCid);
                     }
                     free_active_pad(pad);
                 }
+                BtAudio_CancelPendingForAddr(cmd.bdAddr);
+                g_lastIncomingAudioValid  = FALSE;
+                g_lastIncomingAudioHandle = HCI_CON_HANDLE_INVALID;
                 BtAudio_GetStatus(&ast);
                 if (ast.state != BT360_AUDIO_STATE_IDLE && memcmp(ast.bdAddr, cmd.bdAddr, 6u) == 0) {
                     g_audioManualDisconnect = TRUE;
@@ -1751,7 +2045,11 @@ static VOID pump_ipc_commands(VOID) {
                 }
                 paired_db_remove(cmd.bdAddr);
                 gap_drop_link_key_for_bd_addr(cmd.bdAddr);
-                BtLog_Printf("BT360: Dispositivo %02X:%02X:%02X:%02X:%02X:%02X olvidado.",
+                /* Also delete BLE bonding keys so re-pairing Xbox One S / Series works cleanly! */
+                gap_delete_bonding(BD_ADDR_TYPE_LE_PUBLIC, cmd.bdAddr);
+                gap_delete_bonding(BD_ADDR_TYPE_LE_RANDOM, cmd.bdAddr);
+                g_bleWlConfigured = FALSE;
+                BtLog_Printf("BT360: Dispositivo %02X:%02X:%02X:%02X:%02X:%02X olvidado (Classic + BLE).",
                              cmd.bdAddr[0], cmd.bdAddr[1], cmd.bdAddr[2],
                              cmd.bdAddr[3], cmd.bdAddr[4], cmd.bdAddr[5]);
                 break;
@@ -1772,13 +2070,39 @@ static VOID pump_rumble_feedback(VOID) {
         if (!g_activePads[i].inUse || g_activePads[i].xinputSlot < 0) {
             continue;
         }
+        if (!g_activePads[i].isBle && g_activePads[i].hidCid != 0 &&
+            g_activePads[i].padType == BT_PAD_SWITCH_PRO &&
+            g_activePads[i].switchInitStage != 0u && g_activePads[i].switchInitStage < 3u) {
+            DWORD nowSw = GetTickCount();
+            if ((int32_t)(nowSw - g_activePads[i].switchInitTick) >= 0) {
+                uint16_t lenSw = 0;
+                if (g_activePads[i].switchInitStage == 1u) {
+                    uint8_t en = 0x01u; /* Enable HD Rumble */
+                    lenSw = BtHid_BuildSwitchProSubcmd(g_outReportBuf, sizeof(g_outReportBuf),
+                                                       g_activePads[i].switchCounter++, 0x48u, &en, 1u);
+                    g_activePads[i].switchInitStage = 2u;
+                    g_activePads[i].switchInitTick  = nowSw + 60u;
+                } else {
+                    uint8_t u = (g_activePads[i].userIndex < 4u) ? g_activePads[i].userIndex : 0u;
+                    uint8_t ledMask = (uint8_t)(1u << u); /* Solid Player LED */
+                    lenSw = BtHid_BuildSwitchProSubcmd(g_outReportBuf, sizeof(g_outReportBuf),
+                                                       g_activePads[i].switchCounter++, 0x30u, &ledMask, 1u);
+                    g_activePads[i].switchInitStage = 3u;
+                }
+                if (lenSw > 1u) {
+                    hid_host_send_report(g_activePads[i].hidCid, g_outReportBuf[0],
+                                         &g_outReportBuf[1], (uint8_t)(lenSw - 1u));
+                }
+            }
+        }
         if (BtXInput_ConsumeRumble(g_activePads[i].xinputSlot, &left, &right)) {
             uint16_t len = 0;
             if (!g_activePads[i].isBle && g_activePads[i].hidCid != 0) {
+                uint8_t pIdx = (g_activePads[i].userIndex < 4u) ? g_activePads[i].userIndex : 0u;
                 if (g_activePads[i].padType == BT_PAD_DS4) {
-                    len = BtHid_BuildDs4Rumble(g_outReportBuf, sizeof(g_outReportBuf), left, right);
+                    len = BtHid_BuildDs4Rumble(g_outReportBuf, sizeof(g_outReportBuf), pIdx, left, right);
                 } else if (g_activePads[i].padType == BT_PAD_DUALSENSE) {
-                    len = BtHid_BuildDualSenseRumble(g_outReportBuf, sizeof(g_outReportBuf), left, right);
+                    len = BtHid_BuildDualSenseRumble(g_outReportBuf, sizeof(g_outReportBuf), pIdx, left, right);
                 } else if (g_activePads[i].padType == BT_PAD_DS3) {
                     len = BtHid_BuildDs3LedRumble(g_outReportBuf, sizeof(g_outReportBuf),
                                                   g_activePads[i].userIndex, left, right);
@@ -1807,6 +2131,7 @@ VOID BtHost_Init(VOID) {
     ULONG i;
     memset(g_activePads, 0, sizeof(g_activePads));
     for (i = 0; i < BT360_MAX_VIRTUAL_PADS; i++) {
+        g_activePads[i].conHandle  = HCI_CON_HANDLE_INVALID;
         g_activePads[i].xinputSlot = -1;
         g_activePads[i].userIndex  = 0xFFu;
     }
@@ -1834,14 +2159,16 @@ VOID BtHost_TickPassive(VOID) {
         }
         g_btstackPoweredOn = FALSE;
         g_btstackWorking   = FALSE;
+        g_bleBgScanActive  = FALSE;
+        g_bleConnecting    = FALSE;
         hci_power_control(HCI_POWER_OFF);
-        BtXInput_Notify(L"BT360: Bluetooth dongle disconnected");
+        BtLang_Notify(BL_ADAPTER_REMOVED);
     }
 
     /* Check DualShock 3 / DualShock 4 USB Bluetooth pairing completions */
     if (BtUsb_ConsumeDs3PairedFlag()) {
         g_ds3RecentlyPaired = TRUE;
-        BtXInput_Notify(L"BT360: DualShock 3 paired! Unplug USB & press PS");
+        BtLang_Notify(BL_DS3_PAIRED_UNPLUG);
     }
     {
         uint8_t ds4Addr[6];
@@ -1852,7 +2179,7 @@ VOID BtHost_TickPassive(VOID) {
             gap_store_link_key_for_bd_addr(ds4Addr, ds4Key, COMBINATION_KEY);
             BtLog_Printf("BT360: Link Key de DualShock 4 (%02X:%02X:%02X:%02X:%02X:%02X) guardada en bt360_keys.bin!",
                          ds4Addr[0], ds4Addr[1], ds4Addr[2], ds4Addr[3], ds4Addr[4], ds4Addr[5]);
-            BtXInput_Notify(L"BT360: DualShock 4 paired! Unplug USB & press PS");
+            BtLang_Notify(BL_DS4_PAIRED_UNPLUG);
         }
     }
 
@@ -1860,65 +2187,93 @@ VOID BtHost_TickPassive(VOID) {
     if (g_btstackWorking && BtXInput_PollQuickScanCombo()) {
         if (g_scanning) {
             host_stop_scan_internal();
-            BtXInput_Notify(L"BT360: Scan stopped");
+            BtLang_Notify(BL_SCAN_STOPPED);
         } else {
             host_start_scan_internal(30u, TRUE);
         }
     }
 
-    /* Global in-game / in-app audio volume hotkeys (LB + RB + D-Pad Up/Down/Left/Right) */
+    /* Guide-only audio volume control (XamIsUIActive + Right Stick Y / Click RS, 0% game interference, SILENT!) */
     {
         int hk = BtXInput_PollAudioHotkey();
         if (hk != 0) {
             BT360_IPC_AUDIO_STATUS ast;
-            WCHAR msg[64];
-            char  ascii[64];
-            size_t k;
             BtAudio_GetStatus(&ast);
             if (hk == 1) {
-                DWORD nv = (ast.volume <= 90u) ? ((DWORD)ast.volume + 10u) : 100u;
+                DWORD nv = (ast.volume <= 95u) ? ((DWORD)ast.volume + 5u) : 100u;
+                BtAudio_SetMute(FALSE);
                 BtAudio_SetVolume(nv);
                 g_a2dpVolume = nv;
-                RtlSnprintf(ascii, sizeof(ascii) - 1u, "BT360 Audio: Volume %lu%%", (unsigned long)nv);
             } else if (hk == -1) {
-                DWORD nv = (ast.volume >= 10u) ? ((DWORD)ast.volume - 10u) : 0u;
+                DWORD nv = (ast.volume >= 5u) ? ((DWORD)ast.volume - 5u) : 0u;
+                BtAudio_SetMute(FALSE);
                 BtAudio_SetVolume(nv);
                 g_a2dpVolume = nv;
-                RtlSnprintf(ascii, sizeof(ascii) - 1u, "BT360 Audio: Volume %lu%%", (unsigned long)nv);
             } else {
                 BOOL nm = ast.muted ? FALSE : TRUE;
                 BtAudio_SetMute(nm);
-                RtlSnprintf(ascii, sizeof(ascii) - 1u, nm ? "BT360 Audio: Muted" : "BT360 Audio: Sound active");
+                BtAudio_NotifyVolume(ast.volume, nm);  /* one toast per mute toggle (volume steps stay toast-free) */
+                if (!nm) {
+                    BtAudio_SetVolume(ast.volume);     /* unmute -> audible tick at the restored level */
+                }
             }
-            ascii[sizeof(ascii) - 1u] = '\0';
-            for (k = 0; k < 63u && ascii[k]; k++) msg[k] = (WCHAR)(unsigned char)ascii[k];
-            msg[k] = L'\0';
-            BtXInput_Notify(msg);
         }
     }
 
-    /* Time-sliced 3-phase scan (GIAC -> LIAC -> BLE -> GIAC) + auto-stop timer */
+    /* Time-sliced Classic <-> BLE scan with safety timeout fallback on BOTH phases + auto-stop timer */
     if (g_scanning) {
         DWORD now = GetTickCount();
         if ((int32_t)(now - g_scanEndTick) >= 0) {
             host_stop_scan_internal();
         } else if (g_scanPhase == SCAN_PHASE_BLE && (int32_t)(now - g_scanPhaseEndTick) >= 0) {
             g_scanPhase        = SCAN_PHASE_GIAC;
-            g_scanPhaseEndTick = now + 13500u;
+            g_scanPhaseEndTick = now + 6500u;
             gap_stop_scan();
-            BtLog_Printf("SCAN: Fase BLE terminada -> reiniciando fase Classic GIAC (12.8 s)...");
+            if (g_rnrBusy && hci_can_send_command_packet_now()) {
+                hci_send_cmd(&hci_remote_name_request_cancel, g_rnrActiveAddr);
+                g_rnrBusy = FALSE;
+            }
+            BtLog_Printf("SCAN: Fase BLE terminada -> reiniciando fase Classic GIAC (5.1 s)...");
             gap_inquiry_set_lap(0x9E8B33u);
-            gap_inquiry_start(10u);
+            gap_inquiry_start(4u);
+        } else if (g_scanPhase != SCAN_PHASE_BLE && (int32_t)(now - g_scanPhaseEndTick) >= 0) {
+            g_scanPhase        = SCAN_PHASE_BLE;
+            g_scanPhaseEndTick = now + 5000u;
+            gap_inquiry_stop();
+            BtLog_Printf("SCAN: Timeout fase Classic -> forzando fase BLE (5 s)...");
+            gap_set_scan_duplicate_filter(true);
+            gap_set_scan_params(1, 0x00A0, 0x0030, 0);
+            gap_start_scan();
+            pump_next_rnr();
         }
     }
 
-    /* Execute queued IPC commands, HCI watchdog, TestRumble auto-stop, BT rumble, A2DP SBC audio, and wired USB HID */
+    /* Execute queued IPC commands, HCI timeouts/watchdog, TestRumble auto-stop, BT rumble, A2DP SBC audio, and wired USB HID */
     if (g_btstackWorking && !g_pageTimeoutSet && hci_can_send_command_packet_now()) {
         g_pageTimeoutSet = TRUE;
-        hci_send_cmd(&hci_write_page_timeout, 0x1000u); /* 2.56 s Classic Page Timeout */
+        hci_send_cmd(&hci_write_page_timeout, 0x2000u); /* 5.12 s Classic Page Timeout (better for Apple H1 / Beats / Buds) */
+    } else if (g_btstackWorking && !g_acceptTimeoutSet && hci_can_send_command_packet_now()) {
+        g_acceptTimeoutSet = TRUE;
+        hci_send_cmd(&bt360_hci_write_conn_accept_timeout, 0x7D00u); /* 20.0 s Connection Accept Timeout (BlueRetro) */
     }
-    if (g_btstackWorking && bt360_hci_watchdog_tick(GetTickCount())) {
-        BtLog_Printf("HCI WATCHDOG: num_cmd_packets recuperado automaticamente!");
+    if (g_btstackWorking) {
+        int wd = bt360_hci_watchdog_tick(GetTickCount());
+        if (wd == 1) {
+            BtLog_Printf("HCI WATCHDOG: num_cmd_packets recuperado automaticamente!");
+        } else if (wd == 2 && !g_pendingHciSoftReset) {
+            ULONG k;
+            BtLog_Printf("HCI WATCHDOG CRITICO: 3 timeouts seguidos -> reinicio limpio HCI_POWER_OFF->ON!");
+            host_stop_scan_internal();
+            BtAudio_Disconnect();
+            for (k = 0; k < BT360_MAX_VIRTUAL_PADS; k++) {
+                free_active_pad(&g_activePads[k]);
+            }
+            g_pendingHciSoftReset = TRUE;
+            g_btstackPoweredOn    = FALSE;
+            g_btstackWorking      = FALSE;
+            hci_power_control(HCI_POWER_OFF);
+            return;
+        }
     }
     pump_ipc_commands();
     BtXInput_TickTestRumble();
@@ -1926,42 +2281,140 @@ VOID BtHost_TickPassive(VOID) {
     BtAudio_TickPassive();
     BtUsbHid_TickPassive();
 
-    /* Auto-save newly connected A2DP audio device + background auto-reconnect for saved audio devices */
+    /* Auto-save newly connected A2DP audio device + background auto-reconnect with smart backoff */
     if (g_btstackWorking) {
+        static DWORD s_audioAutoConnBackoffMs = 12000u;
         uint8_t curAudioState = BtAudio_GetState();
         DWORD   nowTick       = GetTickCount();
 
         if (curAudioState == BT360_AUDIO_STATE_STREAMING && g_prevAudioState != BT360_AUDIO_STATE_STREAMING) {
             BT360_IPC_AUDIO_STATUS ast;
             BtAudio_GetStatus(&ast);
-            g_audioManualDisconnect = FALSE;
+            g_audioManualDisconnect  = FALSE;
+            s_audioAutoConnBackoffMs = 12000u;
             paired_db_upsert(ast.bdAddr, BT360_ADDR_CLASSIC, BT360_DEV_CLASS_AUDIO, BT_PAD_UNKNOWN, ast.deviceName);
+            {
+                /* Auto-reconnect tries the last streamed headset first */
+                const BT_PAIRED_ENTRY* last = paired_db_find(ast.bdAddr);
+                if (last != NULL) {
+                    g_audioAutoConnIdx = (ULONG)(last - g_pairedFile.entries);
+                }
+            }
         }
         g_prevAudioState = curAudioState;
 
-        if (!g_scanning && !g_audioManualDisconnect && curAudioState == BT360_AUDIO_STATE_IDLE) {
+        /* Never page out while a paired headset's incoming ACL is up: paging during its setup wedges the CSR8510 clone */
+        if (!g_scanning && !g_audioManualDisconnect && !g_lastIncomingAudioValid &&
+            curAudioState == BT360_AUDIO_STATE_IDLE && BtCfg_AudioAutoReconnect()) {
             if (g_nextAudioAutoConnTick == 0u) {
+                uint8_t pref[6];
+                const BT_PAIRED_ENTRY* pe;
                 g_nextAudioAutoConnTick = nowTick + 4000u; /* First check 4s after boot */
+                /* Headset chosen in the Manager goes first at power-on */
+                if (BtCfg_PreferredAudio(pref) && (pe = paired_db_find(pref)) != NULL) {
+                    g_audioAutoConnIdx = (ULONG)(pe - g_pairedFile.entries);
+                }
             } else if ((int32_t)(nowTick - g_nextAudioAutoConnTick) >= 0) {
                 ULONG attempt;
-                /* Fast 12s cycle with 2.56s Page Timeout -> auto-connects ANY paired speaker/headset within seconds! */
-                g_nextAudioAutoConnTick = nowTick + 12000u;
+                BOOL  triedAny = FALSE;
+                g_nextAudioAutoConnTick = nowTick + s_audioAutoConnBackoffMs;
                 for (attempt = 0; attempt < BT_PAIRED_MAX; attempt++) {
                     ULONG idx = (g_audioAutoConnIdx + attempt) % BT_PAIRED_MAX;
                     const BT_PAIRED_ENTRY* pe = &g_pairedFile.entries[idx];
                     if (pe->inUse && pe->deviceClass == BT360_DEV_CLASS_AUDIO) {
                         g_audioAutoConnIdx = (idx + 1u) % BT_PAIRED_MAX;
-                        BtLog_Printf("AUTO-RECONNECT: Buscando audio emparejado '%s' (%02X:%02X:%02X:%02X:%02X:%02X)...",
+                        BtLog_Printf("AUTO-RECONNECT: Buscando audio emparejado '%s' (%02X:%02X:%02X:%02X:%02X:%02X) [prox=%lus]...",
                                      pe->name, pe->bdAddr[0], pe->bdAddr[1], pe->bdAddr[2],
-                                     pe->bdAddr[3], pe->bdAddr[4], pe->bdAddr[5]);
+                                     pe->bdAddr[3], pe->bdAddr[4], pe->bdAddr[5],
+                                     (unsigned long)(s_audioAutoConnBackoffMs / 1000u));
+                        stop_ble_bg_scan();
                         BtAudio_Connect(pe->bdAddr, pe->name);
+                        triedAny = TRUE;
                         break;
+                    }
+                }
+                if (triedAny) {
+                    if (s_audioAutoConnBackoffMs < 20000u) {
+                        s_audioAutoConnBackoffMs = 20000u;
+                    } else if (s_audioAutoConnBackoffMs < 40000u) {
+                        s_audioAutoConnBackoffMs = 40000u;
                     }
                 }
             }
         } else if (curAudioState == BT360_AUDIO_STATE_STREAMING) {
-            g_lastIncomingAudioValid = FALSE;
-            g_nextAudioAutoConnTick  = nowTick + 6000u; /* If headset turns off and back on, reconnect quickly! */
+            g_lastIncomingAudioValid  = FALSE;
+            g_lastIncomingAudioHandle = HCI_CON_HANDLE_INVALID;
+            s_audioAutoConnBackoffMs  = 12000u;
+            g_nextAudioAutoConnTick   = nowTick + 6000u; /* If headset turns off and back on, reconnect quickly! */
+        }
+
+        /* Background passive BLE auto-reconnect for paired Xbox One S / Series BLE controllers */
+        if (g_bleConnecting && (nowTick - g_bleConnectStartTick) >= 6000u) {
+            ULONG k;
+            BtLog_Printf("AUTO-RECONNECT BLE: Timeout de conexion (6s) -> cancelando y rearmando escucha...");
+            gap_connect_cancel();
+            g_bleConnecting = FALSE;
+            for (k = 0; k < BT360_MAX_VIRTUAL_PADS; k++) {
+                if (g_activePads[k].inUse && g_activePads[k].isBle &&
+                    g_activePads[k].conHandle == HCI_CON_HANDLE_INVALID &&
+                    g_activePads[k].xinputSlot < 0) {
+                    free_active_pad(&g_activePads[k]);
+                }
+            }
+            g_bleBgScanNextTick = nowTick + 2500u;
+        }
+
+        /* Sync LE hardware whitelist once per pairing change (fits controller le_whitelist_capacity cleanly!) */
+        if (!g_bleWlConfigured && g_pairedLoaded && !g_bleBgScanActive && !g_scanning && !g_bleConnecting) {
+            ULONG k;
+            ULONG bleCount = 0;
+            uint8_t wlCap = bt360_get_le_whitelist_capacity();
+            g_bleWlConfigured = TRUE;
+            gap_whitelist_clear();
+            for (k = 0; k < BT_PAIRED_MAX; k++) {
+                const BT_PAIRED_ENTRY* pe = &g_pairedFile.entries[k];
+                if (pe->inUse && pe->deviceClass == BT360_DEV_CLASS_GAMEPAD && pe->addrType != BT360_ADDR_CLASSIC) {
+                    bleCount++;
+                }
+            }
+            if (bleCount > 0u && wlCap > 0u && bleCount <= (ULONG)wlCap) {
+                for (k = 0; k < BT_PAIRED_MAX; k++) {
+                    const BT_PAIRED_ENTRY* pe = &g_pairedFile.entries[k];
+                    if (pe->inUse && pe->deviceClass == BT360_DEV_CLASS_GAMEPAD && pe->addrType != BT360_ADDR_CLASSIC) {
+                        bd_addr_t bda;
+                        bd_addr_type_t bt = (pe->addrType == BT360_ADDR_LE_RANDOM) ? BD_ADDR_TYPE_LE_RANDOM : BD_ADDR_TYPE_LE_PUBLIC;
+                        memcpy(bda, pe->bdAddr, 6u);
+                        gap_whitelist_add(bt, bda);
+                    }
+                }
+                g_bleUseWhitelist = TRUE;
+                BtLog_Printf("BLE WHITELIST: Filtro hardware activado (%lu mandos, cap=%u).",
+                             (unsigned long)bleCount, (unsigned)wlCap);
+            } else {
+                g_bleUseWhitelist = FALSE;
+            }
+        }
+
+        /* Re-read curAudioState AFTER above actions so outgoing BtAudio_Connect never collides with BLE scan! */
+        curAudioState = BtAudio_GetState();
+        if (!g_scanning && !g_bleConnecting &&
+            curAudioState != BT360_AUDIO_STATE_CONNECTING &&
+            curAudioState != BT360_AUDIO_STATE_CONNECTED) {
+            if (has_unconnected_paired_ble_pad()) {
+                if (!g_bleBgScanActive && (int32_t)(nowTick - g_bleBgScanNextTick) >= 0) {
+                    /* Ultra-gentle PASSIVE BLE scan (~9% duty: 30ms/320ms, hardware whitelist when possible) */
+                    gap_set_scan_duplicate_filter(true);
+                    gap_set_scan_params(0, 0x0200, 0x0030, g_bleUseWhitelist ? 1 : 0);
+                    gap_start_scan();
+                    g_bleBgScanActive = TRUE;
+                    BtLog_Printf("AUTO-RECONNECT BLE: Escucha pasiva activa (%s).",
+                                 g_bleUseWhitelist ? "whitelist HW" : "filtro SW");
+                }
+            } else if (g_bleBgScanActive) {
+                stop_ble_bg_scan();
+            }
+        } else if (g_bleBgScanActive) {
+            stop_ble_bg_scan();
         }
     }
 }
@@ -1974,6 +2427,50 @@ BOOL BtHost_HasConnectedBtPad(VOID) {
         }
     }
     return FALSE;
+}
+
+BOOL BtHost_HasConnectedClassicBtPad(VOID) {
+    ULONG i;
+    for (i = 0; i < BT360_MAX_VIRTUAL_PADS; i++) {
+        if (g_activePads[i].inUse && !g_activePads[i].isBle && g_activePads[i].xinputSlot >= 0) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+BOOL BtHost_LookupDeviceName(const uint8_t bdAddr[6], char* outName, size_t outCap) {
+    const BT_PAIRED_ENTRY* pe;
+    KIRQL                  oldIrql;
+    ULONG                  k;
+    BOOL                   found = FALSE;
+
+    if (bdAddr == NULL || outName == NULL || outCap == 0u) {
+        return FALSE;
+    }
+
+    pe = paired_db_find(bdAddr);
+    if (pe != NULL && pe->name[0] != '\0') {
+        size_t len = strlen(pe->name);
+        if (len >= outCap) len = outCap - 1u;
+        memcpy(outName, pe->name, len);
+        outName[len] = '\0';
+        return TRUE;
+    }
+
+    oldIrql = KfAcquireSpinLock(&g_ipcLock);
+    for (k = 0; k < g_discoveredCount; k++) {
+        if (memcmp(g_discovered[k].bdAddr, bdAddr, 6u) == 0 && g_discovered[k].name[0] != '\0') {
+            size_t len = strlen(g_discovered[k].name);
+            if (len >= outCap) len = outCap - 1u;
+            memcpy(outName, g_discovered[k].name, len);
+            outName[len] = '\0';
+            found = TRUE;
+            break;
+        }
+    }
+    KfReleaseSpinLock(&g_ipcLock, oldIrql);
+    return found;
 }
 
 /* ============================================================================
@@ -1998,6 +2495,9 @@ static BOOL enqueue_ipc_cmd(BT_IPC_CMD_TYPE type, DWORD arg, const BYTE* bdAddr,
         ok = TRUE;
     }
     KfReleaseSpinLock(&g_ipcLock, oldIrql);
+    if (ok) {
+        BtWorker_Wake();
+    }
     return ok;
 }
 
@@ -2094,9 +2594,11 @@ BOOL Bt360Ipc_GetPairedDevices(BT360_IPC_DEVICE* outList, DWORD maxCount, DWORD*
                 outList[count].addrType    = pe->addrType;
                 outList[count].deviceClass = pe->deviceClass;
                 outList[count].padType     = pe->padType;
+                outList[count].rssi        = -127; /* Offline/unknown sentinel (never fake 3 green bars!) */
                 outList[count].isPaired    = 1u;
                 outList[count].isConnected = ((pad != NULL && pad->xinputSlot >= 0) || audioConn) ? 1u : 0u;
                 outList[count].userIndex   = (pad != NULL) ? pad->userIndex : 0xFFu;
+                outList[count].reserved[0] = (pad != NULL) ? pad->batteryInfo : BT360_BATT_UNKNOWN;
                 memcpy(outList[count].name, pe->name, BT360_IPC_NAME_LEN);
             }
             count++;

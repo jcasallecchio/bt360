@@ -16,8 +16,8 @@
  * - XamUserBindDeviceCallback: retail 17559 0x816D9060 / devkit 17489 0x817A34B8 (verified by signature!)
  */
 
-#define BT_VIRTUAL_CTX_BASE    0x10000008u
-#define BT_VIRTUAL_UID_BASE    0xB7360100u
+#define BT_VIRTUAL_CTX_BASE    0x10000005u
+#define BT_VIRTUAL_UID_BASE    0xA7553952u
 
 #define XNOTIFY_TYPE_PREFERRED_REVIEW 14u /* Standard XNotify toast — requires ZERO XAM patch! */
 
@@ -39,12 +39,15 @@ typedef DWORD    (*FN_XAM_INPUT_GET_CAPS_EX)(DWORD unk, DWORD dwUserIndex, DWORD
 typedef VOID     (*FN_XNOTIFY_QUEUE_UI)(DWORD type, DWORD userIndex, DWORD priority, LPCWSTR text, ULONGLONG context);
 typedef DWORD    (*FN_XAM_SEND_XENON_BTN)(DWORD dwUserIndex);
 typedef int      (*FN_XAM_USER_BIND_DEVICE)(DWORD controllerId, DWORD deviceContext, BYTE category, BYTE disconnect, BYTE* outUserIndex);
+typedef BOOL     (*FN_XAM_IS_UI_ACTIVE)(VOID);
 
 typedef struct _BT_VIRTUAL_PAD {
-    volatile BOOL  active;
+    volatile BOOL  active;    /* TRUE while a BT/USB pad is currently feeding this slot */
+    volatile BOOL  xamBound;  /* TRUE once bound in XAM; kept bound & reused across disconnects to avoid XAM unbind crash! */
     uint8_t        userIndex;
     uint8_t        isUsb;
     uint8_t        padType;
+    uint8_t        batteryInfo; /* BT360_BATT_UNKNOWN or (pct 0..100 | BT360_BATT_CHARGING_BIT) */
     uint8_t        deviceId[6];
     char           name[BT360_IPC_NAME_LEN];
     DWORD          deviceContext;
@@ -53,7 +56,9 @@ typedef struct _BT_VIRTUAL_PAD {
     BOOL           rawGuide;
     XINPUT_GAMEPAD state;
     BOOL           guidePressed;
-    DWORD          lastGuideTick;
+    DWORD          lastGuideTick; /* when the current Guide press started */
+    BOOL           guideHeld;     /* Guide already fired for this press (one Guide per press) */
+    BOOL           guideOffSent;  /* long-hold power-off already requested for this press */
     uint8_t        rumbleLeft;
     uint8_t        rumbleRight;
     volatile BOOL  rumbleDirty;
@@ -72,31 +77,25 @@ static FN_XAM_INPUT_GET_STATE  g_fnXamInputGetState = NULL;
 static FN_XNOTIFY_QUEUE_UI     g_fnXNotifyQueueUI   = NULL;
 static FN_XAM_SEND_XENON_BTN   g_fnSendXenonBtn     = NULL;
 static FN_XAM_USER_BIND_DEVICE g_fnUserBindDevice   = NULL;
+static FN_XAM_IS_UI_ACTIVE     g_fnXamIsUIActive    = NULL;
 static BOOL                    g_xinputReady        = FALSE;
 
-/* Quick-scan combo state: LB + RB + BACK held >= 2000 ms */
-static DWORD g_comboStartTick = 0;
-static BOOL  g_comboTriggered = FALSE;
-
-/* Global in-game audio hotkey repeat state: LB + RB + DPAD_UP/DOWN/LEFT/RIGHT */
-static DWORD g_volHotkeyLastTick = 0;
-static BOOL  g_muteComboHeld     = FALSE;
+/* Guide-only volume & quick-scan state (updated from Hook_XInputdReadState ONLY when g_uiActive == TRUE!) */
+static volatile BOOL           g_uiActive           = FALSE;
+static volatile DWORD          g_guideOwnerCtx      = 0;
+static volatile LONG           g_guideRightY        = 0;
+static volatile LONG           g_guideButtons       = 0;
+static volatile DWORD          g_guideInputTick     = 0;
+static DWORD                   g_comboStartTick     = 0;
+static BOOL                    g_comboTriggered     = FALSE;
+static DWORD                   g_volHotkeyLastTick  = 0;
+static BOOL                    g_muteBtnHeld        = FALSE;
 
 static int find_slot_by_user(DWORD userIndex) {
     int i;
     for (i = 0; i < (int)BT360_MAX_VIRTUAL_PADS; i++) {
-        if (g_pads[i].active && g_pads[i].userIndex == (uint8_t)userIndex) {
+        if ((g_pads[i].active || g_pads[i].xamBound) && g_pads[i].userIndex == (uint8_t)userIndex) {
             return i;
-        }
-    }
-    return -1;
-}
-
-static int find_slot_by_context(DWORD ctx) {
-    if (ctx >= BT_VIRTUAL_CTX_BASE && ctx < BT_VIRTUAL_CTX_BASE + BT360_MAX_VIRTUAL_PADS) {
-        int slot = (int)(ctx - BT_VIRTUAL_CTX_BASE);
-        if (g_pads[slot].active) {
-            return slot;
         }
     }
     return -1;
@@ -133,35 +132,98 @@ static FN_XAM_USER_BIND_DEVICE locate_xam_bind_callback(VOID) {
     return NULL;
 }
 
+static __inline VOID capture_and_strip_guide_audio(DWORD ctx, PXINPUT_GAMEPAD pPad) {
+    if (g_uiActive && pPad != NULL) {
+        SHORT ry   = pPad->sThumbRY;
+        WORD  btns = pPad->wButtons;
+        BOOL  busy = (ry > 16000 || ry < -16000 ||
+                      (btns & (XINPUT_GAMEPAD_RIGHT_THUMB | XINPUT_GAMEPAD_LEFT_SHOULDER |
+                               XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_BACK)) != 0u) ? TRUE : FALSE;
+        if (busy || ctx == g_guideOwnerCtx) {
+            g_guideOwnerCtx  = ctx;
+            g_guideRightY    = (LONG)ry;
+            g_guideButtons   = (LONG)btns;
+            g_guideInputTick = GetTickCount();
+        }
+        /* Strip Right Stick Y & RS Click while Guide is open -> ZERO conflict with hud.xex or games! */
+        pPad->sThumbRY = 0;
+        pPad->wButtons = (WORD)(btns & ~XINPUT_GAMEPAD_RIGHT_THUMB);
+    }
+}
+
 /* --- Hooks (NEVER touch CRT; native Xbox 360 controllers pass straight through!) --- */
 static NTSTATUS Hook_XInputdReadState(DWORD dwDeviceContext, PDWORD pdwPacketNumber, PXINPUT_GAMEPAD pInputData, PBOOL pfUnk) {
     FN_XINPUTD_READ_STATE orig = (FN_XINPUTD_READ_STATE)(uintptr_t)g_detourReadState.trampoline;
-    int slot = find_slot_by_context(dwDeviceContext);
 
-    if (slot >= 0) {
+    /*
+     * CRITICAL: NEVER pass a synthetic virtual context (BT_VIRTUAL_CTX_BASE..+3) to real
+     * xboxkrnl!XInputdReadState even after disconnect — xboxkrnl dereferences dwDeviceContext
+     * as a kernel USB device handle and freezes immediately if given 0x10000008!
+     */
+    if (dwDeviceContext >= BT_VIRTUAL_CTX_BASE &&
+        dwDeviceContext <  BT_VIRTUAL_CTX_BASE + BT360_MAX_VIRTUAL_PADS) {
+        int            slot = (int)(dwDeviceContext - BT_VIRTUAL_CTX_BASE);
         KIRQL          oldIrql;
         XINPUT_GAMEPAD localState;
-        DWORD          pktNum;
+        DWORD          pktNum    = 0;
         BOOL           fireGuide = FALSE;
-        uint8_t        userIdx;
+        BOOL           powerOff  = FALSE;
+        uint8_t        offAddr[6];
+        BOOL           isActive;
+        uint8_t        userIdx   = 0;
 
         if (pInputData == NULL) {
             return (NTSTATUS)0xC000000DL; /* STATUS_INVALID_PARAMETER */
         }
 
-        oldIrql = KfAcquireSpinLock(&g_padLock);
-        localState = g_pads[slot].state;
-        pktNum     = ++g_pads[slot].packetNumber;
-        userIdx    = g_pads[slot].userIndex;
-        if (g_pads[slot].guidePressed && !BtRemap_GetBypass()) {
-            DWORD now = GetTickCount();
-            if (now - g_pads[slot].lastGuideTick >= 1000u) {
-                g_pads[slot].lastGuideTick = now;
-                fireGuide = TRUE;
+        memset(&localState, 0, sizeof(localState));
+
+        oldIrql  = KfAcquireSpinLock(&g_padLock);
+        isActive = g_pads[slot].active;
+        if (isActive) {
+            localState = g_pads[slot].state;
+            pktNum     = g_pads[slot].packetNumber;
+            userIdx    = g_pads[slot].userIndex;
+            if (g_pads[slot].guidePressed && !BtRemap_GetBypass()) {
+                DWORD now = GetTickCount();
+                if (!g_pads[slot].guideHeld) {
+                    /* Open the Guide once per press, like a real 360 pad (holding no longer re-opens it) */
+                    g_pads[slot].guideHeld     = TRUE;
+                    g_pads[slot].lastGuideTick = now;
+                    fireGuide = TRUE;
+                } else if (!g_pads[slot].guideOffSent && !g_pads[slot].isUsb &&
+                           (now - g_pads[slot].lastGuideTick) >= 2500u) {
+                    /* Long hold = "turn off controller": drop the Bluetooth link so the pad powers down */
+                    g_pads[slot].guideOffSent = TRUE;
+                    memcpy(offAddr, g_pads[slot].deviceId, 6u);
+                    powerOff = TRUE;
+                }
+            } else {
+                g_pads[slot].guideHeld    = FALSE;
+                g_pads[slot].guideOffSent = FALSE;
             }
         }
         KfReleaseSpinLock(&g_padLock, oldIrql);
 
+        if (!isActive) {
+            /*
+             * ZERO-FREEZE SILENT-PARK (retail 17559):
+             * Keep returning STATUS_SUCCESS with neutral zeroed gamepad while the BT pad is off.
+             * Neither XamUserBindDeviceCallback(disconnect=1) nor returning errors from XInputd/XamInput
+             * is safe for synthetic virtual contexts on 17559 -> XAM triggers unhooked kernel teardown
+             * and freezes the console. Silent-Park keeps the console 100% alive and reconnects instantly!
+             */
+            memset(pInputData, 0, sizeof(*pInputData));
+            if (pdwPacketNumber != NULL) {
+                *pdwPacketNumber = pktNum;
+            }
+            if (pfUnk != NULL) {
+                *pfUnk = FALSE;
+            }
+            return STATUS_SUCCESS;
+        }
+
+        capture_and_strip_guide_audio(dwDeviceContext, &localState);
         *pInputData = localState;
         if (pdwPacketNumber != NULL) {
             *pdwPacketNumber = pktNum;
@@ -172,64 +234,111 @@ static NTSTATUS Hook_XInputdReadState(DWORD dwDeviceContext, PDWORD pdwPacketNum
         if (fireGuide && g_fnSendXenonBtn != NULL) {
             g_fnSendXenonBtn(userIdx);
         }
+        if (powerOff) {
+            Bt360Ipc_DisconnectDevice(offAddr);
+        }
         return STATUS_SUCCESS;
     }
 
-    return orig(dwDeviceContext, pdwPacketNumber, pInputData, pfUnk);
+    {
+        NTSTATUS st = orig(dwDeviceContext, pdwPacketNumber, pInputData, pfUnk);
+        if (NT_SUCCESS(st) && pInputData != NULL) {
+            /* Non-destructive Guide Menu Overlay (inspired by xbox360-bluetooth):
+             * When the Xbox Guide is open and a physical controller holds P1, allow any active
+             * Bluetooth pad on P2..P4 to navigate the Guide seamlessly without overriding P1! */
+            if (g_uiActive) {
+                int   s;
+                KIRQL oldIrql = KfAcquireSpinLock(&g_padLock);
+                for (s = 0; s < (int)BT360_MAX_VIRTUAL_PADS; s++) {
+                    if (g_pads[s].active && g_pads[s].userIndex > 0u) {
+                        const XINPUT_GAMEPAD* bt = &g_pads[s].state;
+                        WORD navBtns = (WORD)(bt->wButtons & (WORD)(0xFFFFu & ~(XINPUT_GAMEPAD_RIGHT_THUMB | BT360_XINPUT_GUIDE_BIT)));
+                        pInputData->wButtons |= navBtns;
+                        if (pInputData->sThumbLX > -8000 && pInputData->sThumbLX < 8000 &&
+                            (bt->sThumbLX <= -8000 || bt->sThumbLX >= 8000)) {
+                            pInputData->sThumbLX = bt->sThumbLX;
+                        }
+                        if (pInputData->sThumbLY > -8000 && pInputData->sThumbLY < 8000 &&
+                            (bt->sThumbLY <= -8000 || bt->sThumbLY >= 8000)) {
+                            pInputData->sThumbLY = bt->sThumbLY;
+                        }
+                    }
+                }
+                KfReleaseSpinLock(&g_padLock, oldIrql);
+            }
+            capture_and_strip_guide_audio(dwDeviceContext, pInputData);
+        }
+        return st;
+    }
 }
 
+static VOID fill_virtual_caps(XINPUT_CAPABILITIES_EX_K* pCaps) {
+    memset(pCaps, 0, sizeof(*pCaps));
+    pCaps->Type                       = XINPUT_DEVTYPE_GAMEPAD;
+    pCaps->SubType                    = XINPUT_DEVSUBTYPE_GAMEPAD;
+    pCaps->Flags                      = 0;
+    pCaps->Gamepad.wButtons           = 0xF3FFu;
+    pCaps->Gamepad.bLeftTrigger       = 0xFFu;
+    pCaps->Gamepad.bRightTrigger      = 0xFFu;
+    pCaps->Gamepad.sThumbLX           = (SHORT)-64;
+    pCaps->Gamepad.sThumbLY           = (SHORT)-64;
+    pCaps->Gamepad.sThumbRX           = (SHORT)-64;
+    pCaps->Gamepad.sThumbRY           = (SHORT)-64;
+    pCaps->Vibration.wLeftMotorSpeed  = 0xFF00u;
+    pCaps->Vibration.wRightMotorSpeed = 0xFF00u;
+}
+
+/* Match hiddriver360 (main.cpp:1330) & xbox360-bluetooth: call orig FIRST, override only if NOT_CONNECTED & active */
 static DWORD Hook_XamInputGetCapabilitiesEx(DWORD unk, DWORD dwUserIndex, DWORD dwFlags, XINPUT_CAPABILITIES_EX_K* pCaps) {
     FN_XAM_INPUT_GET_CAPS_EX orig = (FN_XAM_INPUT_GET_CAPS_EX)(uintptr_t)g_detourGetCaps.trampoline;
-    DWORD user = ((dwUserIndex & 0xFFu) == 0xFFu) ? 0u : (dwUserIndex & 3u);
-    int   slot = find_slot_by_user(user);
+    DWORD status = orig(unk, dwUserIndex, dwFlags, pCaps);
+    DWORD u = dwUserIndex;
+    KIRQL oldIrql;
+    int   slot;
 
-    /* Intercept virtual BT controllers BEFORE orig() so XAM never passes synthetic ctx to xboxkrnl */
-    if (slot >= 0) {
-        if (pCaps == NULL) {
-            return ERROR_INVALID_PARAMETER;
-        }
-        memset(pCaps, 0, sizeof(*pCaps));
-        pCaps->Type                       = XINPUT_DEVTYPE_GAMEPAD;
-        pCaps->SubType                    = XINPUT_DEVSUBTYPE_GAMEPAD;
-        pCaps->Flags                      = 0;
-        pCaps->Gamepad.wButtons           = 0xF3FFu;
-        pCaps->Gamepad.bLeftTrigger       = 0xFFu;
-        pCaps->Gamepad.bRightTrigger      = 0xFFu;
-        pCaps->Gamepad.sThumbLX           = (SHORT)-64;
-        pCaps->Gamepad.sThumbLY           = (SHORT)-64;
-        pCaps->Gamepad.sThumbRX           = (SHORT)-64;
-        pCaps->Gamepad.sThumbRY           = (SHORT)-64;
-        pCaps->Vibration.wLeftMotorSpeed  = 0xFF00u;
-        pCaps->Vibration.wRightMotorSpeed = 0xFF00u;
-        return ERROR_SUCCESS;
+    if ((u & 0xFFu) == 0xFFu) u = 0u;
+    if (pCaps == NULL || status != ERROR_DEVICE_NOT_CONNECTED || u >= 4u) {
+        return status;
     }
 
-    return orig(unk, dwUserIndex, dwFlags, pCaps);
+    oldIrql = KfAcquireSpinLock(&g_padLock);
+    slot = find_slot_by_user(u);
+    KfReleaseSpinLock(&g_padLock, oldIrql);
+
+    if (slot >= 0) {
+        fill_virtual_caps(pCaps);
+        return ERROR_SUCCESS;
+    }
+    return status;
 }
 
+/* Match hiddriver360 (main.cpp:1307) & xbox360-bluetooth: call orig FIRST, override only if NOT_CONNECTED & active */
 static DWORD Hook_XamInputSetState(DWORD dwUserIndex, DWORD dwFlags, XINPUT_VIBRATION* pVib, BYTE bAmp, BYTE bFreq, BYTE bOff) {
     FN_XAM_INPUT_SET_STATE orig = (FN_XAM_INPUT_SET_STATE)(uintptr_t)g_detourSetState.trampoline;
-    DWORD user = ((dwUserIndex & 0xFFu) == 0xFFu) ? 0u : (dwUserIndex & 3u);
-    int   slot = find_slot_by_user(user);
+    DWORD status = orig(dwUserIndex, dwFlags, pVib, bAmp, bFreq, bOff);
+    DWORD u = dwUserIndex;
+    KIRQL oldIrql;
+    int   slot;
 
-    /* Capture rumble BEFORE orig() for virtual BT controllers (native Xbox 360 pads pass straight through) */
-    if (slot >= 0) {
-        if (pVib != NULL) {
-            KIRQL   oldIrql;
-            uint8_t left  = (uint8_t)(pVib->wLeftMotorSpeed >> 8);
-            uint8_t right = (uint8_t)(pVib->wRightMotorSpeed >> 8);
-            oldIrql = KfAcquireSpinLock(&g_padLock);
-            if (g_pads[slot].rumbleLeft != left || g_pads[slot].rumbleRight != right) {
-                g_pads[slot].rumbleLeft  = left;
-                g_pads[slot].rumbleRight = right;
-                g_pads[slot].rumbleDirty = TRUE;
-            }
-            KfReleaseSpinLock(&g_padLock, oldIrql);
-        }
-        return ERROR_SUCCESS;
+    if ((u & 0xFFu) == 0xFFu) u = 0u;
+    if (status != ERROR_DEVICE_NOT_CONNECTED || u >= 4u) {
+        return status;
     }
 
-    return orig(dwUserIndex, dwFlags, pVib, bAmp, bFreq, bOff);
+    oldIrql = KfAcquireSpinLock(&g_padLock);
+    slot = find_slot_by_user(u);
+    if (slot >= 0 && pVib != NULL) {
+        uint8_t left  = (uint8_t)(pVib->wLeftMotorSpeed >> 8);
+        uint8_t right = (uint8_t)(pVib->wRightMotorSpeed >> 8);
+        if (g_pads[slot].rumbleLeft != left || g_pads[slot].rumbleRight != right) {
+            g_pads[slot].rumbleLeft  = left;
+            g_pads[slot].rumbleRight = right;
+            g_pads[slot].rumbleDirty = TRUE;
+        }
+    }
+    KfReleaseSpinLock(&g_padLock, oldIrql);
+
+    return (slot >= 0) ? ERROR_SUCCESS : status;
 }
 
 /* Integrated UsbdSecPatch (InvoxiPlayGames): lets wired 3rd-party XInput USB controllers work natively with rumble */
@@ -296,16 +405,18 @@ BOOL BtXInput_Init(VOID) {
     XexGetProcedureAddress(hXam,  402u, &pSetState);
     XexGetProcedureAddress(hXam,  685u, &pGetCaps);
     XexGetProcedureAddress(hXam,  656u, (PVOID*)&g_fnXNotifyQueueUI);
+    XexGetProcedureAddress(hXam,  748u, (PVOID*)&g_fnXamIsUIActive);
     XexGetProcedureAddress(hXam, 1286u, (PVOID*)&g_fnSendXenonBtn);
 
     g_fnUserBindDevice = locate_xam_bind_callback();
 
-    BtLog_Printf("XINPUT: ReadState=%p GetCapsEx=%p SetState=%p XNotify=%p Bind=%p",
+    BtLog_Printf("XINPUT: ReadState=%p GetCapsEx=%p SetState=%p XNotify=%p UIActive=%p Bind=%p",
                  pReadState, pGetCaps, pSetState,
                  (PVOID)(uintptr_t)g_fnXNotifyQueueUI,
+                 (PVOID)(uintptr_t)g_fnXamIsUIActive,
                  (PVOID)(uintptr_t)g_fnUserBindDevice);
 
-    if (pReadState == NULL || pGetCaps == NULL || pSetState == NULL || g_fnUserBindDevice == NULL) {
+    if (pReadState == NULL || g_fnXamInputGetState == NULL || pGetCaps == NULL || pSetState == NULL || g_fnUserBindDevice == NULL) {
         BtLog_Printf("XINPUT ERR: Faltan simbolos requeridos; hooks desactivados por seguridad.");
         return FALSE;
     }
@@ -321,7 +432,7 @@ BOOL BtXInput_Init(VOID) {
     }
 
     g_xinputReady = TRUE;
-    BtLog_Printf("XINPUT: 3 hooks instalados limpiamente (XInputdReadState, GetCapabilitiesEx, SetState).");
+    BtLog_Printf("XINPUT: 3 hooks instalados limpiamente (estilo hiddriver360: ReadState, GetCapabilitiesEx, SetState).");
     return TRUE;
 }
 
@@ -331,13 +442,56 @@ int BtXInput_AttachSlot(uint8_t* outUserIndex) {
     uint8_t assignedUser = 0xFFu;
     DWORD   ctx;
     KIRQL   oldIrql;
+    BOOL    physOccupied[4] = { FALSE, FALSE, FALSE, FALSE };
 
     if (!g_xinputReady || g_fnUserBindDevice == NULL) {
         return -1;
     }
 
+    /* Fast path: reuse an already XAM-bound Silent-Park slot (zero XAM churn, zero freeze!) */
+    oldIrql = KfAcquireSpinLock(&g_padLock);
     for (i = 0; i < (int)BT360_MAX_VIRTUAL_PADS; i++) {
-        if (!g_pads[i].active) {
+        if (!g_pads[i].active && g_pads[i].xamBound && g_pads[i].userIndex < 4u) {
+            uint8_t savedUser = g_pads[i].userIndex;
+            DWORD   savedCtx  = g_pads[i].deviceContext;
+            memset(&g_pads[i], 0, sizeof(g_pads[i]));
+            g_pads[i].deviceContext = savedCtx;
+            g_pads[i].userIndex     = savedUser;
+            g_pads[i].batteryInfo   = BT360_BATT_UNKNOWN;
+            g_pads[i].xamBound      = TRUE;
+            g_pads[i].active        = TRUE;
+            slot                    = i;
+            assignedUser            = savedUser;
+            break;
+        }
+    }
+    KfReleaseSpinLock(&g_padLock, oldIrql);
+
+    if (slot >= 0) {
+        if (outUserIndex) {
+            *outUserIndex = assignedUser;
+        }
+        BtLog_Printf("XINPUT: Reutilizando slot=%d (Silent-Park J%u, ctx=0x%08lX)",
+                     slot, (unsigned)(assignedUser + 1u), (unsigned long)g_pads[slot].deviceContext);
+        return slot;
+    }
+
+    /* Probe which user ports (0..3) ALREADY have a physical Xbox 360 controller so P1 is NEVER stolen */
+    if (g_fnXamInputGetState != NULL) {
+        DWORD u;
+        for (u = 0; u < 4u; u++) {
+            if (find_slot_by_user(u) < 0) {
+                XINPUT_STATE st;
+                memset(&st, 0, sizeof(st));
+                if (g_fnXamInputGetState(u, 0u, &st) == ERROR_SUCCESS) {
+                    physOccupied[u] = TRUE;
+                }
+            }
+        }
+    }
+
+    for (i = 0; i < (int)BT360_MAX_VIRTUAL_PADS; i++) {
+        if (!g_pads[i].active && !g_pads[i].xamBound) {
             slot = i;
             break;
         }
@@ -351,15 +505,21 @@ int BtXInput_AttachSlot(uint8_t* outUserIndex) {
     memset(&g_pads[slot], 0, sizeof(g_pads[slot]));
     g_pads[slot].deviceContext = ctx;
     g_pads[slot].userIndex     = 0xFFu;
+    g_pads[slot].batteryInfo   = BT360_BATT_UNKNOWN;
+    g_pads[slot].xamBound      = TRUE;
     g_pads[slot].active        = TRUE;
     KfReleaseSpinLock(&g_padLock, oldIrql);
 
     g_fnUserBindDevice(BT_VIRTUAL_UID_BASE + (DWORD)slot, ctx, 0, FALSE, &assignedUser);
 
-    if (assignedUser >= 4u) {
-        BtLog_Printf("XINPUT WARN: XamUserBindDeviceCallback no asigno puerto libre (idx=%u)",
+    if (assignedUser >= 4u || physOccupied[assignedUser]) {
+        BtLog_Printf("XINPUT WARN: Puerto %u no disponible o reservado por mando fisico!",
                      (unsigned)assignedUser);
-        g_pads[slot].active = FALSE;
+        oldIrql = KfAcquireSpinLock(&g_padLock);
+        g_pads[slot].active   = FALSE;
+        g_pads[slot].xamBound = FALSE;
+        KfReleaseSpinLock(&g_padLock, oldIrql);
+        g_fnUserBindDevice(BT_VIRTUAL_UID_BASE + (DWORD)slot, ctx, 0u, 1u, NULL);
         return -1;
     }
 
@@ -376,23 +536,49 @@ int BtXInput_AttachSlot(uint8_t* outUserIndex) {
 }
 
 VOID BtXInput_DetachSlot(int slot) {
-    DWORD ctx;
-    KIRQL oldIrql;
+    KIRQL   oldIrql;
+    uint8_t savedUser;
+    DWORD   savedCtx;
 
-    if (slot < 0 || slot >= (int)BT360_MAX_VIRTUAL_PADS || !g_pads[slot].active) {
+    if (slot < 0 || slot >= (int)BT360_MAX_VIRTUAL_PADS) {
         return;
     }
 
-    ctx = g_pads[slot].deviceContext;
-    if (g_fnUserBindDevice != NULL) {
-        g_fnUserBindDevice(BT_VIRTUAL_UID_BASE + (DWORD)slot, ctx, 0, TRUE, NULL);
-    }
-
     oldIrql = KfAcquireSpinLock(&g_padLock);
+    if (!g_pads[slot].active) {
+        KfReleaseSpinLock(&g_padLock, oldIrql);
+        return;
+    }
+    savedUser = g_pads[slot].userIndex;
+    savedCtx  = g_pads[slot].deviceContext;
+    /*
+     * ZERO-FREEZE SILENT-PARK:
+     * Keep xamBound=TRUE and userIndex parked with neutral zeroed state so XAM never triggers
+     * its crashing kernel teardown on 17559, while active=FALSE lets BT360 Manager show the port
+     * as disconnected and immediately reuse it on reconnect!
+     */
     memset(&g_pads[slot], 0, sizeof(g_pads[slot]));
+    g_pads[slot].deviceContext = savedCtx;
+    g_pads[slot].userIndex     = savedUser;
+    g_pads[slot].batteryInfo   = BT360_BATT_UNKNOWN;
+    g_pads[slot].xamBound      = TRUE;
+    g_pads[slot].active        = FALSE;
     KfReleaseSpinLock(&g_padLock, oldIrql);
 
-    BtLog_Printf("XINPUT: Mando virtual slot=%d desvinculado de XAM.", slot);
+    BtLog_Printf("XINPUT: Mando virtual slot=%d en Silent-Park J%u (ctx=0x%08lX, sin unbind XAM).",
+                 slot, (unsigned)(savedUser + 1u), (unsigned long)savedCtx);
+}
+
+VOID BtXInput_SetSlotBattery(int slot, uint8_t batteryInfo) {
+    KIRQL oldIrql;
+    if (slot < 0 || slot >= (int)BT360_MAX_VIRTUAL_PADS) {
+        return;
+    }
+    oldIrql = KfAcquireSpinLock(&g_padLock);
+    if (g_pads[slot].active) {
+        g_pads[slot].batteryInfo = batteryInfo;
+    }
+    KfReleaseSpinLock(&g_padLock, oldIrql);
 }
 
 VOID BtXInput_SetSlotMeta(int slot, const uint8_t deviceId[6], BOOL isUsb, uint8_t padType, const char* name) {
@@ -465,10 +651,11 @@ VOID BtXInput_GetActivePorts(BT360_IPC_PORT_INFO outPorts[4]) {
     for (i = 0; i < (int)BT360_MAX_VIRTUAL_PADS; i++) {
         if (g_pads[i].active && g_pads[i].userIndex < 4u) {
             uint8_t u = g_pads[i].userIndex;
-            outPorts[u].active    = 1u;
-            outPorts[u].isUsb     = g_pads[i].isUsb;
-            outPorts[u].padType   = g_pads[i].padType;
-            outPorts[u].userIndex = u;
+            outPorts[u].active      = 1u;
+            outPorts[u].isUsb       = g_pads[i].isUsb;
+            outPorts[u].padType     = g_pads[i].padType;
+            outPorts[u].userIndex   = u;
+            outPorts[u].batteryInfo = g_pads[i].batteryInfo;
             memcpy(outPorts[u].deviceId, g_pads[i].deviceId, 6u);
             memcpy(outPorts[u].name, g_pads[i].name, BT360_IPC_NAME_LEN);
         }
@@ -586,42 +773,129 @@ BOOL BtXInput_ConsumeRumble(int slot, uint8_t* outLeft, uint8_t* outRight) {
     return dirty;
 }
 
-VOID BtXInput_Notify(const WCHAR* message) {
-    if (g_fnXNotifyQueueUI != NULL && message != NULL) {
-        g_fnXNotifyQueueUI(XNOTIFY_TYPE_PREFERRED_REVIEW, XUSER_INDEX_ANY, 2u, message, 0);
+/*
+ * Persistent static WCHAR ring + 1-shot title-process dispatcher:
+ * On Xbox 360 retail 17559, xam!XNotifyQueueUI silently drops notifications called from
+ * SYSTEM threads (KeGetCurrentProcessType() != 1). Spawning a tiny non-system thread
+ * (CreationFlags = 0) guarantees the native Xbox 360 toast appears in Aurora & games!
+ */
+static WCHAR          g_notifyRing[8][96];
+static volatile LONG  g_notifyRingIdx = 0;
+
+static VOID XNotifyThreadProc(PVOID param) {
+    const WCHAR* text = (const WCHAR*)param;
+    if (g_fnXNotifyQueueUI != NULL && text != NULL) {
+        g_fnXNotifyQueueUI(XNOTIFY_TYPE_PREFERRED_REVIEW, XUSER_INDEX_ANY, 2u, text, 0);
     }
 }
 
-BOOL BtXInput_PollQuickScanCombo(VOID) {
-    DWORD i;
-    BOOL  comboDown = FALSE;
-    DWORD now;
-    const WORD MASK = (WORD)(XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_BACK);
+static VOID dispatch_xnotify_safe(WCHAR* persistentText) {
+    if (g_fnXNotifyQueueUI == NULL || persistentText == NULL) {
+        return;
+    }
+    if (KeGetCurrentProcessType() == 1u) { /* PROC_USER (title context) */
+        g_fnXNotifyQueueUI(XNOTIFY_TYPE_PREFERRED_REVIEW, XUSER_INDEX_ANY, 2u, persistentText, 0);
+    } else {
+        HANDLE   hThread = NULL;
+        ULONG    tid     = 0;
+        NTSTATUS st      = ExCreateThread(
+            &hThread,
+            0x4000u,
+            &tid,
+            XapiThreadStartup,
+            XNotifyThreadProc,
+            persistentText,
+            0u /* 0 = Title/User process thread (NOT EX_CREATE_FLAG_SYSTEM!) */
+        );
+        if (NT_SUCCESS(st) && hThread != NULL) {
+            NtClose(hThread);
+        } else {
+            g_fnXNotifyQueueUI(XNOTIFY_TYPE_PREFERRED_REVIEW, XUSER_INDEX_ANY, 2u, persistentText, 0);
+        }
+    }
+}
 
-    if (g_fnXamInputGetState == NULL) {
+VOID BtXInput_Notify(const WCHAR* message) {
+    if (g_fnXNotifyQueueUI != NULL && message != NULL) {
+        ULONG  idx = (ULONG)(InterlockedIncrement(&g_notifyRingIdx) - 1);
+        WCHAR* dst = g_notifyRing[idx & 7u];
+        size_t i;
+        for (i = 0; i < 95u && message[i] != L'\0'; i++) {
+            dst[i] = message[i];
+        }
+        dst[i] = L'\0';
+        dispatch_xnotify_safe(dst);
+    }
+}
+
+VOID BtXInput_NotifyAscii(const char* ascii) {
+    if (g_fnXNotifyQueueUI != NULL && ascii != NULL) {
+        ULONG  idx = (ULONG)(InterlockedIncrement(&g_notifyRingIdx) - 1);
+        WCHAR* dst = g_notifyRing[idx & 7u];
+        size_t i;
+        for (i = 0; i < 95u && ascii[i] != '\0'; i++) {
+            dst[i] = (WCHAR)(unsigned char)ascii[i];
+        }
+        dst[i] = L'\0';
+        dispatch_xnotify_safe(dst);
+    }
+}
+
+/* Update g_uiActive via XamIsUIActive (ord 748) and collect pre-mask Guide inputs (virtual + native!) */
+static BOOL poll_guide_inputs(WORD* outButtons, SHORT* outRightY) {
+    BOOL  uiOpen = (g_fnXamIsUIActive != NULL && g_fnXamIsUIActive()) ? TRUE : FALSE;
+    DWORD now    = GetTickCount();
+    WORD  btns   = 0;
+    SHORT ry     = 0;
+    KIRQL oldIrql;
+    int   i;
+
+    g_uiActive = uiOpen;
+    if (!uiOpen) {
+        g_guideRightY  = 0;
+        g_guideButtons = 0;
+        *outButtons    = 0;
+        *outRightY     = 0;
         return FALSE;
     }
 
-    for (i = 0; i < 4u; i++) {
-        XINPUT_STATE st;
-        memset(&st, 0, sizeof(st));
-        if (g_fnXamInputGetState(i, 0, &st) == ERROR_SUCCESS) {
-            if ((st.Gamepad.wButtons & MASK) == MASK) {
-                comboDown = TRUE;
-                break;
+    if ((now - g_guideInputTick) < 250u) {
+        btns = (WORD)g_guideButtons;
+        ry   = (SHORT)g_guideRightY;
+    }
+
+    oldIrql = KfAcquireSpinLock(&g_padLock);
+    for (i = 0; i < (int)BT360_MAX_VIRTUAL_PADS; i++) {
+        if (g_pads[i].active) {
+            btns |= g_pads[i].state.wButtons;
+            if (g_pads[i].state.sThumbRY > 16000 || g_pads[i].state.sThumbRY < -16000) {
+                ry = g_pads[i].state.sThumbRY;
             }
         }
     }
+    KfReleaseSpinLock(&g_padLock, oldIrql);
 
-    if (!comboDown) {
+    *outButtons = btns;
+    *outRightY  = ry;
+    return TRUE;
+}
+
+BOOL BtXInput_PollQuickScanCombo(VOID) {
+    WORD  btns = 0;
+    SHORT ry   = 0;
+    DWORD now;
+    const WORD MASK = (WORD)(XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER | XINPUT_GAMEPAD_BACK);
+
+    /* Strictly gated on Xbox Guide being open -> ZERO accidental activation in games! */
+    if (!poll_guide_inputs(&btns, &ry) || (btns & MASK) != MASK) {
         g_comboStartTick = 0;
         g_comboTriggered = FALSE;
         return FALSE;
     }
 
     now = GetTickCount();
-    if (g_comboStartTick == 0) {
-        g_comboStartTick = now;
+    if (g_comboStartTick == 0u) {
+        g_comboStartTick = now ? now : 1u;
         return FALSE;
     }
 
@@ -633,51 +907,34 @@ BOOL BtXInput_PollQuickScanCombo(VOID) {
 }
 
 int BtXInput_PollAudioHotkey(VOID) {
-    DWORD i;
     WORD  btns = 0;
-    BOOL  anyDown = FALSE;
+    SHORT ry   = 0;
     DWORD now;
-    const WORD MOD_MASK = (WORD)(XINPUT_GAMEPAD_LEFT_SHOULDER | XINPUT_GAMEPAD_RIGHT_SHOULDER);
 
-    if (g_fnXamInputGetState == NULL) {
-        return 0;
-    }
-
-    for (i = 0; i < 4u; i++) {
-        XINPUT_STATE st;
-        memset(&st, 0, sizeof(st));
-        if (g_fnXamInputGetState(i, 0, &st) == ERROR_SUCCESS) {
-            if ((st.Gamepad.wButtons & MOD_MASK) == MOD_MASK) {
-                btns = st.Gamepad.wButtons;
-                anyDown = TRUE;
-                break;
-            }
-        }
-    }
-
-    if (!anyDown) {
-        g_muteComboHeld = FALSE;
+    /* Guide-open-only control: Right Stick Up (+5%), Right Stick Down (-5%), RS Click (Mute) */
+    if (!poll_guide_inputs(&btns, &ry)) {
+        g_muteBtnHeld = FALSE;
         return 0;
     }
 
     now = GetTickCount();
 
-    if ((btns & (XINPUT_GAMEPAD_DPAD_LEFT | XINPUT_GAMEPAD_DPAD_RIGHT)) != 0u) {
-        if (!g_muteComboHeld) {
-            g_muteComboHeld = TRUE;
+    if ((btns & XINPUT_GAMEPAD_RIGHT_THUMB) != 0u) {
+        if (!g_muteBtnHeld) {
+            g_muteBtnHeld = TRUE;
             return 2; /* Toggle Mute */
         }
         return 0;
     }
-    g_muteComboHeld = FALSE;
+    g_muteBtnHeld = FALSE;
 
-    if ((btns & XINPUT_GAMEPAD_DPAD_UP) != 0u) {
-        if ((now - g_volHotkeyLastTick) >= 220u) {
+    if (ry > 18000) {
+        if ((now - g_volHotkeyLastTick) >= 180u) {
             g_volHotkeyLastTick = now;
             return 1; /* Volume Up */
         }
-    } else if ((btns & XINPUT_GAMEPAD_DPAD_DOWN) != 0u) {
-        if ((now - g_volHotkeyLastTick) >= 220u) {
+    } else if (ry < -18000) {
+        if ((now - g_volHotkeyLastTick) >= 180u) {
             g_volHotkeyLastTick = now;
             return -1; /* Volume Down */
         }

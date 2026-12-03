@@ -26,8 +26,8 @@
 #define USB_REQ_SET_CONFIGURATION   0x09u
 
 #define BT_TX_QUEUE_CAP             16u
-#define BT_RX_QUEUE_CAP             24u
-#define BT_MAX_PKT_BYTES            656u /* 4 B HCI ACL header + 640 B ACL payload + margin */
+#define BT_RX_QUEUE_CAP             64u
+#define BT_MAX_PKT_BYTES            688u /* 4 B HCI ACL header + 679 B 2-DH5 ACL payload + margin */
 
 typedef struct _BT_PKT_SLOT {
     uint8_t  type;
@@ -112,7 +112,7 @@ typedef struct _BT_DS3_USB_CTX {
 /* Xenon L2 cache-line aligned (128 B) DMA transfer buffers */
 __declspec(align(128)) static uint8_t g_dmaCmdBuf[280];
 __declspec(align(128)) static uint8_t g_dmaIntBuf[64];
-__declspec(align(128)) static uint8_t g_dmaBulkInBuf[64];
+__declspec(align(128)) static uint8_t g_dmaBulkInBuf[512]; /* 512 B for USB 2.0 High-Speed BT 5.x/6.0 dongles */
 __declspec(align(128)) static uint8_t g_dmaBulkOutBuf[BT_MAX_PKT_BYTES];
 __declspec(align(128)) static uint8_t g_dmaDs3Buf[16];
 
@@ -120,6 +120,37 @@ static BT_USB_CTX        g_usb;
 static BT_DS3_USB_CTX    g_ds3;
 static USB_DRIVER_OBJECT g_btDriver;
 static KDPC_K            g_txDpc;
+static volatile BOOL     g_lastMatchIsBt = FALSE;
+static volatile USHORT   g_lastMatchVid  = 0;
+static volatile USHORT   g_lastMatchPid  = 0;
+
+/*
+ * Selective USB boot-grab for retail kernel 2.0.17559.0 (from Jacckii/Xbox360-Series-Controllers-Native):
+ * Re-offers ONLY unrecognized USB ports (e.g. BT dongle plugged in before power-on) via
+ * UsbdTitleDriverResetAllUnrecognizedPorts (xboxkrnl ord 890) on USBD's DPC CPU 2.
+ * Already-claimed devices (like Slim/E internal USB Wi-Fi) are NOT in K_UNRECOGNIZED and stay 100% untouched!
+ */
+#define K17559_UNRECOGNIZED_TABLE   0x801A7FA0u
+#define K17559_UNRECOGNIZED_COUNT   20u
+#define K17559_USBD_TIMER_DPC       0x801721D0u
+#define K17559_RESET_UNREC_ADDR     0x800D9BB8u
+#define ORD_XEX_EXEC_MODULE_HANDLE  403u
+#define ORD_USBD_RESET_UNRECOGNIZED 890u
+#define BOOT_GRAB_CTX_SIZE          0x1000u
+#define BOOT_GRAB_EVENT_OFFSET      0x1Cu
+
+typedef VOID (*FN_USBD_RESET_UNRECOGNIZED)(PVOID Context);
+
+__declspec(align(16)) static uint8_t g_bootGrabCtx[BOOT_GRAB_CTX_SIZE];
+static KDPC_K                        g_bootGrabDpc;
+static FN_USBD_RESET_UNRECOGNIZED    g_pResetAllUnrecognized = NULL;
+static HANDLE*                       g_pExecModuleHandle     = NULL;
+static BOOL                          g_bootGrabDone          = TRUE;
+static BOOL                          g_bootGrabSwitched      = FALSE;
+static HANDLE                        g_bootGrabLastTitle     = NULL;
+static DWORD                         g_bootGrabStartTick     = 0;
+static DWORD                         g_bootGrabStableTick    = 0;
+static DWORD                         g_bootGrabLastPollTick  = 0;
 
 /* Lock-protected static TX queues (separate CMD & ACL so ACL never blocks HCI commands!) */
 static ULONG       g_txLock = 0;
@@ -176,6 +207,7 @@ static VOID rx_queue_push(uint8_t pktType, const uint8_t* data, uint16_t len) {
         g_rxDrops++;
     }
     KfReleaseSpinLock(&g_rxLock, oldIrql);
+    BtWorker_Wake();
 }
 
 /* Arm Interrupt IN (CPU 2 @ DISPATCH_LEVEL) */
@@ -389,6 +421,7 @@ static VOID OnControlComplete(PUSB_TRB Trb, NTSTATUS Status) {
     /* Normal HCI Command transfer finished */
     g_ctrlDoneSeq++;
     InterlockedIncrement(&g_txSentEvents);
+    BtWorker_Wake();
     PumpTxOnCpu2();
 }
 
@@ -434,7 +467,7 @@ static VOID OnInterruptComplete(PUSB_TRB Trb, NTSTATUS Status) {
             g_usb.evtExpectedLen = 0;
         }
         if (g_usb.evtExpectedLen == 0 && g_usb.evtAsmLen >= 2u) {
-            g_usb.evtExpectedLen = (uint16_t)(2u + g_dmaIntBuf[1]);
+            g_usb.evtExpectedLen = (uint16_t)(2u + g_usb.evtAsm[1]);
         }
         if (g_usb.evtExpectedLen >= 2u && g_usb.evtAsmLen >= g_usb.evtExpectedLen) {
             rx_queue_push(HCI_EVENT_PACKET, g_usb.evtAsm, g_usb.evtExpectedLen);
@@ -519,6 +552,7 @@ static VOID OnBulkOutComplete(PUSB_TRB Trb, NTSTATUS Status) {
 
     if (!g_usb.removing && g_usb.attached && g_usb.ready) {
         InterlockedIncrement(&g_txSentEvents);
+        BtWorker_Wake();
         PumpTxOnCpu2();
     }
 }
@@ -626,6 +660,9 @@ static BOOL BtMatchDevice(
                              InterfaceDesc->bInterfaceClass,
                              InterfaceDesc->bInterfaceSubClass,
                              InterfaceDesc->bInterfaceProtocol)) {
+        g_lastMatchIsBt = FALSE;
+        g_lastMatchVid  = vid;
+        g_lastMatchPid  = pid;
         return TRUE;
     }
 
@@ -639,6 +676,16 @@ static BOOL BtMatchDevice(
                    InterfaceDesc->bInterfaceProtocol == USB_PROTOCOL_BLUETOOTH);
 
     if (!isCsr && !isBtDevClass && !isBtIfClass) {
+        if (vid != 0x045Eu && (InterfaceDesc == NULL || InterfaceDesc->bInterfaceNumber == 0)) {
+            BtLog_Printf("USB SKIP: VID=%04X PID=%04X Dev=%02X/%02X/%02X If=%02X/%02X/%02X",
+                         (unsigned)vid, (unsigned)pid,
+                         (unsigned)DeviceDesc->bDeviceClass,
+                         (unsigned)DeviceDesc->bDeviceSubClass,
+                         (unsigned)DeviceDesc->bDeviceProtocol,
+                         InterfaceDesc ? (unsigned)InterfaceDesc->bInterfaceClass : 0xFFu,
+                         InterfaceDesc ? (unsigned)InterfaceDesc->bInterfaceSubClass : 0xFFu,
+                         InterfaceDesc ? (unsigned)InterfaceDesc->bInterfaceProtocol : 0xFFu);
+        }
         return FALSE;
     }
     if (InterfaceDesc != NULL && InterfaceDesc->bInterfaceNumber != 0) {
@@ -648,12 +695,17 @@ static BOOL BtMatchDevice(
         return FALSE;
     }
 
-    BtLog_Printf("USB MATCH: Dongle BT VID=%04X PID=%04X Class=%02X/%02X/%02X If=%d",
+    g_lastMatchIsBt = TRUE;
+    g_lastMatchVid  = vid;
+    g_lastMatchPid  = pid;
+    BtLog_Printf("USB MATCH: Dongle BT VID=%04X PID=%04X Dev=%02X/%02X/%02X If=%02X/%02X/%02X",
                  (unsigned)vid, (unsigned)pid,
                  (unsigned)DeviceDesc->bDeviceClass,
                  (unsigned)DeviceDesc->bDeviceSubClass,
                  (unsigned)DeviceDesc->bDeviceProtocol,
-                 InterfaceDesc ? (int)InterfaceDesc->bInterfaceNumber : -1);
+                 InterfaceDesc ? (unsigned)InterfaceDesc->bInterfaceClass : 0xFFu,
+                 InterfaceDesc ? (unsigned)InterfaceDesc->bInterfaceSubClass : 0xFFu,
+                 InterfaceDesc ? (unsigned)InterfaceDesc->bInterfaceProtocol : 0xFFu);
     return TRUE;
 }
 
@@ -665,6 +717,7 @@ static VOID BtAddDevice(PVOID DeviceHandle) {
     NTSTATUS                 st;
     USHORT                   vid = 0;
     USHORT                   pid = 0;
+    BOOL                     isBtDongle = FALSE;
 
     devDesc = UsbdGetDeviceDescriptor(DeviceHandle);
     if (devDesc != NULL) {
@@ -672,11 +725,22 @@ static VOID BtAddDevice(PVOID DeviceHandle) {
         pid = bt_bswap16(devDesc->idProduct);
     }
 
+    epIntIn   = UsbdGetEndpointDescriptor(DeviceHandle, 0, USB_ENDPOINT_TYPE_INTERRUPT, USB_DIRECTION_IN);
+    epBulkIn  = UsbdGetEndpointDescriptor(DeviceHandle, 0, USB_ENDPOINT_TYPE_BULK,      USB_DIRECTION_IN);
+    epBulkOut = UsbdGetEndpointDescriptor(DeviceHandle, 0, USB_ENDPOINT_TYPE_BULK,      USB_DIRECTION_OUT);
+
+    /* Recognize BT dongles matched by CSR VID/PID, DeviceClass E0/01/01, OR Interface 0 E0/01/01 (BT 5.x/6.0)! */
+    if ((vid == BT_CSR_VID && pid == BT_CSR_PID) ||
+        (devDesc != NULL && devDesc->bDeviceClass == USB_CLASS_WIRELESS &&
+         devDesc->bDeviceSubClass == USB_SUBCLASS_RF_CONTROLLER &&
+         devDesc->bDeviceProtocol == USB_PROTOCOL_BLUETOOTH) ||
+        (g_lastMatchIsBt && g_lastMatchVid == vid && g_lastMatchPid == pid &&
+         epIntIn != NULL && epBulkIn != NULL && epBulkOut != NULL)) {
+        isBtDongle = TRUE;
+    }
+
     /* Route wired USB HID controllers (DS3/DS4/DualSense/Switch Pro/Generic) to bt360_usb_hid */
-    if (!(vid == BT_CSR_VID && pid == BT_CSR_PID) &&
-        !(devDesc != NULL && devDesc->bDeviceClass == USB_CLASS_WIRELESS &&
-          devDesc->bDeviceSubClass == USB_SUBCLASS_RF_CONTROLLER &&
-          devDesc->bDeviceProtocol == USB_PROTOCOL_BLUETOOTH)) {
+    if (!isBtDongle) {
         if (BtUsbHid_AddDevice(DeviceHandle, vid, pid, 0)) {
             return;
         }
@@ -699,10 +763,6 @@ static VOID BtAddDevice(PVOID DeviceHandle) {
     g_usb.attached = TRUE;
     g_usb.device   = DeviceHandle;
     g_usb.speed    = UsbdGetDeviceSpeed(DeviceHandle);
-
-    epIntIn   = UsbdGetEndpointDescriptor(DeviceHandle, 0, USB_ENDPOINT_TYPE_INTERRUPT, USB_DIRECTION_IN);
-    epBulkIn  = UsbdGetEndpointDescriptor(DeviceHandle, 0, USB_ENDPOINT_TYPE_BULK,      USB_DIRECTION_IN);
-    epBulkOut = UsbdGetEndpointDescriptor(DeviceHandle, 0, USB_ENDPOINT_TYPE_BULK,      USB_DIRECTION_OUT);
 
     if (devDesc != NULL) {
         g_usb.vid       = vid;
@@ -820,8 +880,8 @@ static int xb360_transport_can_send_packet_now(uint8_t packet_type) {
     if (packet_type == HCI_COMMAND_DATA_PACKET) {
         canSend = (((g_cmdTxHead + 1u) % BT_TX_QUEUE_CAP) != g_cmdTxTail) ? 1 : 0;
     } else if (packet_type == HCI_ACL_DATA_PACKET) {
-        canSend = ((((g_aclTxHead + 1u) % BT_TX_QUEUE_CAP) != g_aclTxTail) &&
-                   (((g_aclMediaTxHead + 1u) % BT_TX_QUEUE_CAP) != g_aclMediaTxTail)) ? 1 : 0;
+        /* Never let low-priority A2DP media queue stall high-priority HID/L2CAP signaling */
+        canSend = (((g_aclTxHead + 1u) % BT_TX_QUEUE_CAP) != g_aclTxTail) ? 1 : 0;
     }
     KfReleaseSpinLock(&g_txLock, oldIrql);
     return canSend;
@@ -890,26 +950,16 @@ static const hci_transport_t g_xb360Transport = {
     NULL  /* set_sco_config */
 };
 
-/* Re-enumerate Xbox 360 USB bus at boot (from hiddriver360) so plugged-in BT dongle & USB pads work without replug! */
-typedef int  (*FN_USBD_VOID)(void);
-typedef void (*FN_MM_FREE_PHYS)(DWORD type, DWORD address);
-
-static VOID reenumerate_usb_bus_safe(VOID) {
-    HANDLE          hKrnl = NULL;
-    FN_MM_FREE_PHYS pMmFreePhys = NULL;
-    FN_USBD_VOID    pPowerDown  = NULL;
-    FN_USBD_VOID    pDriverEntry = NULL;
-    DWORD*          pUsbPhysPage = NULL;
-    BOOL            isDevkit;
-    WORD            build = (XboxKrnlVersion != NULL) ? XboxKrnlVersion->Build : 0;
+/*
+ * Apply UsbdSecPatch security descriptor bypasses ONLY — NEVER call UsbdPowerDown()/UsbdDriverEntry()!
+ * Resetting USBD via UsbdDriverEntry() wipes already-registered XAM/XNet USB class drivers (such as
+ * the Xbox 360 Slim/E internal Wi-Fi module and Phat USB Wi-Fi adapter), breaking Wi-Fi completely.
+ */
+static VOID apply_usbd_sec_patch_safe(VOID) {
+    BOOL isDevkit;
+    WORD build = (XboxKrnlVersion != NULL) ? XboxKrnlVersion->Build : 0;
 
     if (build != 17559u && build != 17489u) {
-        return;
-    }
-    if (!NT_SUCCESS(XexGetModuleHandle("xboxkrnl.exe", &hKrnl)) || hKrnl == NULL) {
-        return;
-    }
-    if (!NT_SUCCESS(XexGetProcedureAddress(hKrnl, 189u, (PVOID*)&pMmFreePhys)) || pMmFreePhys == NULL) {
         return;
     }
 
@@ -917,38 +967,155 @@ static VOID reenumerate_usb_bus_safe(VOID) {
     if (isDevkit) {
         *(volatile DWORD*)0x80116298u = 0x48000018u;
         *(volatile DWORD*)0x801132A4u = 0x48000018u;
-        *(volatile DWORD*)0x8010E04Cu = 0x60000000u;
-        *(volatile DWORD*)0x8010E05Cu = 0x60000000u;
         BtDetour_FlushRange((void*)0x80116298u, 1u);
         BtDetour_FlushRange((void*)0x801132A4u, 1u);
-        BtDetour_FlushRange((void*)0x8010E04Cu, 1u);
-        BtDetour_FlushRange((void*)0x8010E05Cu, 1u);
-        pPowerDown   = (FN_USBD_VOID)(uintptr_t)0x8010E140u;
-        pDriverEntry = (FN_USBD_VOID)(uintptr_t)0x8010DE48u;
-        pUsbPhysPage = (DWORD*)(uintptr_t)0x8020A9B8u;
     } else if (build == 17559u) {
         *(volatile DWORD*)0x800E05E4u = 0x48000018u;
         *(volatile DWORD*)0x800DD8E0u = 0x48000018u;
-        *(volatile DWORD*)0x800D8F00u = 0x60000000u;
-        *(volatile DWORD*)0x800D8EF0u = 0x60000000u;
         BtDetour_FlushRange((void*)0x800E05E4u, 1u);
         BtDetour_FlushRange((void*)0x800DD8E0u, 1u);
-        BtDetour_FlushRange((void*)0x800D8F00u, 1u);
-        BtDetour_FlushRange((void*)0x800D8EF0u, 1u);
-        pPowerDown   = (FN_USBD_VOID)(uintptr_t)0x800D8FC8u;
-        pDriverEntry = (FN_USBD_VOID)(uintptr_t)0x800D8D08u;
-        pUsbPhysPage = (DWORD*)(uintptr_t)0x801A8098u;
     } else {
         return;
     }
 
-    BtLog_Printf("USBD: Re-enumerando bus USB para detectar dongle/mandos ya conectados...");
-    pPowerDown();
-    if (*pUsbPhysPage != 0) {
-        pMmFreePhys(0u, *pUsbPhysPage);
+    BtLog_Printf("USBD: UsbdSecPatch aplicado (sin reiniciar bus USB -> Wi-Fi Slim intacto).");
+}
+
+/* DPC callback on USBD's processor (CPU 2): invokes kernel ord 890 asynchronously */
+static VOID UsbBootGrabDpcRoutine(PKDPC_K Dpc, PVOID DeferredContext, PVOID SysArg1, PVOID SysArg2) {
+    (void)Dpc;
+    (void)SysArg1;
+    (void)SysArg2;
+    if (g_pResetAllUnrecognized != NULL && DeferredContext != NULL) {
+        g_pResetAllUnrecognized(DeferredContext);
     }
-    pDriverEntry();
-    BtLog_Printf("USBD: Re-enumeracion USB completada OK!");
+}
+
+static PVOID find_unrecognized_usb_node(VOID) {
+    ULONG i;
+    for (i = 0; i < K17559_UNRECOGNIZED_COUNT; i++) {
+        PVOID node = *(PVOID volatile*)(uintptr_t)(K17559_UNRECOGNIZED_TABLE + i * 8u);
+        if (node != NULL) {
+            return node;
+        }
+    }
+    return NULL;
+}
+
+static VOID init_boot_grab_safe(VOID) {
+    HANDLE hKrnl = NULL;
+    PVOID  pReset = NULL;
+    PVOID  pExec  = NULL;
+    BOOL   isDevkit;
+    WORD   build = (XboxKrnlVersion != NULL) ? XboxKrnlVersion->Build : 0;
+    BYTE   usbdTarget = 3u;
+
+    g_pResetAllUnrecognized = NULL;
+    g_pExecModuleHandle     = NULL;
+    g_bootGrabDone          = TRUE;
+
+    if (build != 17559u) {
+        return;
+    }
+    isDevkit = (*(volatile uint32_t*)0x8010D334u == 0u) ? TRUE : FALSE;
+    if (isDevkit) {
+        return;
+    }
+    if (!NT_SUCCESS(XexGetModuleHandle("xboxkrnl.exe", &hKrnl)) || hKrnl == NULL) {
+        return;
+    }
+
+    /* Verify exact retail 17559 UsbdTitleDriverResetAllUnrecognizedPorts address & PPC prologue */
+    if (NT_SUCCESS(XexGetProcedureAddress(hKrnl, ORD_USBD_RESET_UNRECOGNIZED, &pReset)) &&
+        (uintptr_t)pReset == (uintptr_t)K17559_RESET_UNREC_ADDR) {
+        const uint32_t* insn = (const uint32_t*)pReset;
+        if (insn[0] == 0x7D8802A6u && insn[1] == 0x4803300Du) {
+            g_pResetAllUnrecognized = (FN_USBD_RESET_UNRECOGNIZED)(uintptr_t)pReset;
+        }
+    }
+    if (g_pResetAllUnrecognized == NULL) {
+        BtLog_Printf("USBD BOOT-GRAB: Rutina ord 890 no coincide con retail 17559 -> omitido.");
+        return;
+    }
+
+    if (NT_SUCCESS(XexGetProcedureAddress(hKrnl, ORD_XEX_EXEC_MODULE_HANDLE, &pExec)) && pExec != NULL) {
+        g_pExecModuleHandle = (HANDLE*)pExec;
+    }
+
+    if (*(volatile USHORT*)(uintptr_t)K17559_USBD_TIMER_DPC == 0x0013u) {
+        BYTE t = *(volatile BYTE*)(uintptr_t)(K17559_USBD_TIMER_DPC + 3u);
+        if (t >= 1u && t <= 6u) {
+            usbdTarget = t;
+        }
+    }
+
+    KeInitializeDpc(&g_bootGrabDpc, UsbBootGrabDpcRoutine, g_bootGrabCtx);
+    g_bootGrabDpc.TargetNumber = usbdTarget;
+
+    g_bootGrabStartTick    = GetTickCount();
+    g_bootGrabStableTick   = g_bootGrabStartTick;
+    g_bootGrabLastPollTick = g_bootGrabStartTick;
+    g_bootGrabLastTitle    = (g_pExecModuleHandle != NULL) ? *g_pExecModuleHandle : NULL;
+    g_bootGrabSwitched     = FALSE;
+    g_bootGrabDone         = FALSE;
+
+    BtLog_Printf("USBD BOOT-GRAB: Armado (retail 17559 ord 890 OK, USBD target=%u) -> detectara dongle sin reconectar!",
+                 (unsigned)usbdTarget);
+}
+
+static VOID boot_grab_tick_passive(VOID) {
+    DWORD now;
+    PVOID node;
+
+    if (g_bootGrabDone) {
+        return;
+    }
+    if (g_usb.attached || g_usb.ready) {
+        g_bootGrabDone = TRUE;
+        return;
+    }
+
+    now = GetTickCount();
+    if ((now - g_bootGrabLastPollTick) < 100u) {
+        return;
+    }
+    g_bootGrabLastPollTick = now;
+
+    if (g_pExecModuleHandle != NULL) {
+        HANDLE curTitle = *g_pExecModuleHandle;
+        if (curTitle != g_bootGrabLastTitle) {
+            g_bootGrabLastTitle  = curTitle;
+            g_bootGrabSwitched   = TRUE;
+            g_bootGrabStableTick = now;
+            return;
+        }
+    }
+
+    /* Wait until the initial title switch settles (5s), or 12s if no switch occurred */
+    if (g_bootGrabSwitched) {
+        if ((now - g_bootGrabStableTick) < 5000u) {
+            return;
+        }
+    } else {
+        if ((now - g_bootGrabStartTick) < 12000u) {
+            return;
+        }
+    }
+
+    g_bootGrabDone = TRUE;
+    node = find_unrecognized_usb_node();
+    if (node == NULL) {
+        BtLog_Printf("USBD BOOT-GRAB: Sin dispositivos USB sin driver en tabla del kernel (0x801A7FA0).");
+        return;
+    }
+
+    memset(g_bootGrabCtx, 0, sizeof(g_bootGrabCtx));
+    KeInitializeEvent((PVOID)(g_bootGrabCtx + BOOT_GRAB_EVENT_OFFSET), 0u, FALSE);
+    __lwsync();
+
+    BtLog_Printf("USBD BOOT-GRAB: Dispositivo USB aparcado (node=%p, switched=%d) -> re-ofreciendo via ord 890 (Wi-Fi intacto)!",
+                 node, (int)g_bootGrabSwitched);
+    KeInsertQueueDpc(&g_bootGrabDpc, NULL, NULL);
 }
 
 /* --- Public API --- */
@@ -971,12 +1138,12 @@ VOID BtUsb_RegisterDriver(VOID) {
     g_btDriver.MatchDevice     = BtMatchDevice;
     g_btDriver.OptionalNotify  = NULL;
 
-    /* Re-enumerate USB FIRST so UsbdDriverEntry() resets the driver list, then IMMEDIATELY
-     * register our driver before the ~100ms root-hub port debounce completes! */
-    reenumerate_usb_bus_safe();
-    BtLog_Printf("USBD: Registrando driver BT360 (Bluetooth HCI + Mandos USB HID)...");
+    /* Apply UsbdSecPatch without resetting USBD (Wi-Fi stays 100% functional) and arm selective boot-grab */
+    apply_usbd_sec_patch_safe();
+    BtLog_Printf("USBD: Registrando driver BT360 (Bluetooth HCI + Mandos USB HID, Wi-Fi Slim seguro)...");
     UsbdRegisterDriverObject(&g_btDriver);
     BtLog_Printf("USBD: Driver registrado OK!");
+    init_boot_grab_safe();
 }
 
 const hci_transport_t* BtUsb_GetTransport(VOID) {
@@ -1022,7 +1189,10 @@ VOID BtUsb_PollPassive(VOID) {
     KIRQL       oldIrql;
     BOOL        hasPkt;
     LONG        sentCount;
-    int         budget = 16;
+    int         budget = 32;
+
+    /* 0. Selective boot-grab of already-plugged USB BT dongle (must run even before transport opens!) */
+    boot_grab_tick_passive();
 
     if (!g_transportOpen || g_btstackPacketHandler == NULL) {
         return;
@@ -1091,8 +1261,10 @@ VOID BtUsb_PollPassive(VOID) {
                 ctrlBusySince = now ? now : 1u;
                 lastCtrlSeq   = curSeq;
             } else if ((now - ctrlBusySince) >= 1500u) {
-                ctrlBusySince  = 0u;
+                ctrlBusySince = 0u;
+                oldIrql = KfAcquireSpinLock(&g_txLock);
                 g_usb.ctrlBusy = FALSE;
+                KfReleaseSpinLock(&g_txLock, oldIrql);
                 BtLog_Printf("USB WATCHDOG: EP0 ctrlBusy recuperado tras cambio de titulo!");
                 g_btstackPacketHandler(HCI_EVENT_PACKET, (uint8_t*)pktSentEvent, sizeof(pktSentEvent));
                 KeInsertQueueDpc(&g_txDpc, NULL, NULL);
@@ -1107,8 +1279,10 @@ VOID BtUsb_PollPassive(VOID) {
                 bulkBusySince = now ? now : 1u;
                 lastBulkSeq   = curSeq;
             } else if ((now - bulkBusySince) >= 1500u) {
-                bulkBusySince     = 0u;
+                bulkBusySince = 0u;
+                oldIrql = KfAcquireSpinLock(&g_txLock);
                 g_usb.bulkOutBusy = FALSE;
+                KfReleaseSpinLock(&g_txLock, oldIrql);
                 BtLog_Printf("USB WATCHDOG: BulkOut recuperado tras cambio de titulo!");
                 g_btstackPacketHandler(HCI_EVENT_PACKET, (uint8_t*)pktSentEvent, sizeof(pktSentEvent));
                 KeInsertQueueDpc(&g_txDpc, NULL, NULL);

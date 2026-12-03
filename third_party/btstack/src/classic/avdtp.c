@@ -759,6 +759,7 @@ static void avdtp_handle_sdp_client_query_result(uint8_t packet_type, uint16_t c
     avdtp_connection_t * connection = avdtp_get_connection_for_avdtp_cid(avdtp_sdp_query_context_avdtp_cid);
     if (!connection) {
         log_error("SDP query, connection with 0x%02x cid not found", avdtp_sdp_query_context_avdtp_cid);
+        avdtp_sdp_query_context_avdtp_cid = 0;
         return;
     }
 
@@ -1709,7 +1710,7 @@ void avdtp_init(void){
     if (!avdtp_l2cap_registered){
         avdtp_handle_sdp_client_query_request.callback = &avdtp_handle_start_sdp_client_query;
         avdtp_l2cap_registered = true;
-        l2cap_register_service(&avdtp_packet_handler, BLUETOOTH_PSM_AVDTP, AVDTP_L2CAP_MTU, gap_get_security_level());
+        l2cap_register_service(&avdtp_packet_handler, BLUETOOTH_PSM_AVDTP, AVDTP_L2CAP_MTU, LEVEL_2);
     }
 }
 

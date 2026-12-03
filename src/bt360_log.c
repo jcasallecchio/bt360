@@ -5,7 +5,7 @@
 
 #define BT_LOG_RING_SIZE  16384u
 #define BT_LOG_LINE_MAX   256u
-#define BT_LOG_CHUNK_MAX  1024u
+#define BT_LOG_CHUNK_MAX  4096u
 
 static const char* const BT_LOG_PATH = "\\Device\\Harddisk0\\Partition1\\bt360.log";
 
@@ -80,23 +80,53 @@ VOID BtLog_Printf(const char* fmt, ...) {
     KfReleaseSpinLock(&g_ringSpinLock, oldIrql);
 }
 
+/* Static flush buffer (strictly used on single PASSIVE_LEVEL worker thread — saves 4 KB stack!) */
+static char           g_flushChunk[BT_LOG_CHUNK_MAX];
+
 /* MUST be called strictly at PASSIVE_LEVEL (worker thread). */
 VOID BtLog_FlushToDisk(VOID) {
-    char              chunk[BT_LOG_CHUNK_MAX];
     ULONG             count;
     ANSI_STRING       pathStr;
     OBJECT_ATTRIBUTES oa;
     IO_STATUS_BLOCK   iosb;
-    HANDLE            hFile;
+    HANDLE            hFile = NULL;
     NTSTATUS          st;
     LARGE_INTEGER_K   writeOff;
     KIRQL             oldIrql;
+
+    /* Fast empty check */
+    if (g_ringTail == g_ringHead) {
+        return;
+    }
+
+    RtlInitAnsiString(&pathStr, BT_LOG_PATH);
+    oa.RootDirectory = NULL;
+    oa.ObjectName    = &pathStr;
+    oa.Attributes    = OBJ_CASE_INSENSITIVE;
+    memset(&iosb, 0, sizeof(iosb));
+
+    /* Single open per flush call, without FILE_WRITE_THROUGH (avoids 300ms SATA flush stalls!) */
+    st = NtCreateFile(
+        &hFile,
+        FILE_APPEND_DATA | SYNCHRONIZE,
+        &oa,
+        &iosb,
+        NULL,
+        FILE_ATTRIBUTE_NORMAL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        FILE_OPEN_IF,
+        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE
+    );
+
+    if (!NT_SUCCESS(st) || hFile == NULL) {
+        return;
+    }
 
     for (;;) {
         count = 0;
         oldIrql = KfAcquireSpinLock(&g_ringSpinLock);
         while (g_ringTail != g_ringHead && count < BT_LOG_CHUNK_MAX) {
-            chunk[count++] = g_ring[g_ringTail];
+            g_flushChunk[count++] = g_ring[g_ringTail];
             g_ringTail = (g_ringTail + 1u) % BT_LOG_RING_SIZE;
         }
         KfReleaseSpinLock(&g_ringSpinLock, oldIrql);
@@ -105,38 +135,11 @@ VOID BtLog_FlushToDisk(VOID) {
             break;
         }
 
-        RtlInitAnsiString(&pathStr, BT_LOG_PATH);
-        oa.RootDirectory = NULL;
-        oa.ObjectName    = &pathStr;
-        oa.Attributes    = OBJ_CASE_INSENSITIVE;
-
-        hFile = NULL;
-        memset(&iosb, 0, sizeof(iosb));
-
-        st = NtCreateFile(
-            &hFile,
-            FILE_APPEND_DATA | SYNCHRONIZE,
-            &oa,
-            &iosb,
-            NULL,
-            FILE_ATTRIBUTE_NORMAL,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            FILE_OPEN_IF,
-            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | FILE_WRITE_THROUGH
-        );
-
-        if (!NT_SUCCESS(st) || hFile == NULL) {
-            /* HDD1 not ready yet during early boot; rewind tail and retry on next tick */
-            oldIrql = KfAcquireSpinLock(&g_ringSpinLock);
-            g_ringTail = (g_ringTail + BT_LOG_RING_SIZE - count) % BT_LOG_RING_SIZE;
-            KfReleaseSpinLock(&g_ringSpinLock, oldIrql);
-            break;
-        }
-
         writeOff.u.LowPart  = 0xFFFFFFFFu; /* FILE_WRITE_TO_END_OF_FILE */
         writeOff.u.HighPart = -1;
         memset(&iosb, 0, sizeof(iosb));
-        NtWriteFile(hFile, NULL, NULL, NULL, &iosb, chunk, count, &writeOff);
-        NtClose(hFile);
+        NtWriteFile(hFile, NULL, NULL, NULL, &iosb, g_flushChunk, count, &writeOff);
     }
+
+    NtClose(hFile);
 }

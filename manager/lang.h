@@ -1,230 +1,239 @@
 #ifndef BT360_MANAGER_LANG_H
 #define BT360_MANAGER_LANG_H
 
-typedef enum _BT360_LANG {
-    LANG_EN = 0,
-    LANG_ES = 1,
-    LANG_PT = 2,
-    LANG_FR = 3,
-    LANG_COUNT = 4
-} BT360_LANG;
+/*
+ * Blue360 Manager strings: Spanish (Latin America), English, Portuguese (Brazil).
+ * One X-macro list keeps the enum and the 3-column table in sync.
+ * Rows that are indexed with an offset (S_IN_0 + i, S_ROOT_LBL_0 + i, ...) must stay contiguous.
+ */
+#define BT360_STRINGS(X) \
+    /* --- Header / shared --- */ \
+    X(S_HDR_BT_READY,     "Bluetooth listo", "Bluetooth ready", "Bluetooth pronto") \
+    X(S_HDR_NO_ADAPTER,   "Sin adaptador Bluetooth", "No Bluetooth adapter", "Sem adaptador Bluetooth") \
+    X(S_HDR_SEARCHING,    "Buscando dispositivos...  %u s", "Searching for devices...  %u s", "Procurando dispositivos...  %u s") \
+    X(S_HDR_CONNECTING,   "Conectando a %.20s...", "Connecting to %.20s...", "Conectando a %.20s...") \
+    X(S_HDR_SWITCHING,    "Cambiando de audífonos...", "Switching headset...", "Trocando de fone...") \
+    X(S_CONNECTED,        "Conectado", "Connected", "Conectado") \
+    X(S_NO_ADAPTER_SHORT, "Sin adaptador", "No adapter", "Sem adaptador") \
+    X(S_NONE,             "Ninguno", "None", "Nenhum") \
+    X(S_SELECT,           "Seleccionar", "Select", "Selecionar") \
+    X(S_EXIT,             "Salir", "Exit", "Sair") \
+    X(S_BACK,             "Atrás", "Back", "Voltar") \
+    X(S_CANCEL,           "Cancelar", "Cancel", "Cancelar") \
+    X(S_CHANGE,           "Cambiar", "Change", "Alterar") \
+    X(S_YES,              "SÍ", "YES", "SIM") \
+    X(S_NO,               "NO", "NO", "NÃO") \
+    X(S_DEVICE,           "Dispositivo", "Device", "Dispositivo") \
+    X(S_KIND_AUDIO,       "Audífonos", "Headset", "Fone de ouvido") \
+    X(S_KIND_PAD,         "Control", "Controller", "Controle") \
+    /* --- Root --- */ \
+    X(S_TITLE_ROOT,       "Configuración de Bluetooth", "Bluetooth Settings", "Configurações de Bluetooth") \
+    X(S_ROOT_LBL_0,       "Dispositivos Bluetooth", "Bluetooth Devices", "Dispositivos Bluetooth") \
+    X(S_ROOT_LBL_1,       "Audio inalámbrico", "Wireless Audio", "Áudio sem fio") \
+    X(S_ROOT_LBL_2,       "Controles conectados", "Connected Controllers", "Controles conectados") \
+    X(S_ROOT_LBL_3,       "Asignación de botones", "Button Mapping", "Mapeamento de botões") \
+    X(S_ROOT_LBL_4,       "Probador de control", "Controller Test", "Teste do controle") \
+    X(S_ROOT_LBL_5,       "Opciones", "Options", "Opções") \
+    X(S_ROOT_DESC_0,      "Busca, conecta u olvida tus controles y\naudífonos Bluetooth.", "Search, connect or forget your Bluetooth\ncontrollers and headsets.", "Procure, conecte ou esqueça seus controles\ne fones Bluetooth.") \
+    X(S_ROOT_DESC_1,      "Ajusta el volumen, silencia o prueba el sonido\nde tus audífonos.", "Adjust the volume, mute or test the sound\nof your headset.", "Ajuste o volume, silencie ou teste o som\ndo seu fone.") \
+    X(S_ROOT_DESC_2,      "Mira qué controles están conectados, su batería\ny prueba la vibración.", "See which controllers are connected, their\nbattery, and test vibration.", "Veja quais controles estão conectados, a\nbateria e teste a vibração.") \
+    X(S_ROOT_DESC_3,      "Cambia qué hace cada botón o ajusta la\nsensibilidad de las palancas.", "Change what each button does or adjust\nthe stick sensitivity.", "Altere a função de cada botão ou ajuste a\nsensibilidade das alavancas.") \
+    X(S_ROOT_DESC_4,      "Prueba cada botón, gatillo y palanca para\ncomprobar que tu control funciona bien.", "Test every button, trigger and stick to\nmake sure your controller works.", "Teste cada botão, gatilho e alavanca para\nconferir se o controle funciona bem.") \
+    X(S_ROOT_DESC_5,      "Cambia el idioma, los sonidos del menú y\nrevisa los atajos rápidos.", "Change the language and menu sounds, and\nsee the quick shortcuts.", "Altere o idioma e os sons do menu, e veja\nos atalhos rápidos.") \
+    X(S_ROOT_STATUS,      "Estado actual", "Current status", "Status atual") \
+    X(S_ROOT_BT_FMT,      "Bluetooth: %s", "Bluetooth: %s", "Bluetooth: %s") \
+    X(S_ROOT_PADS_FMT,    "Controles conectados: %d de 4", "Controllers connected: %d of 4", "Controles conectados: %d de 4") \
+    X(S_ROOT_AUDIO_FMT,   "Audífonos: %.22s", "Headset: %.22s", "Fone: %.22s") \
+    X(S_ROOT_TIP,         "Consejo: abre la Guía Xbox y mueve la palanca\nderecha para subir o bajar el volumen.", "Tip: open the Xbox Guide and move the right\nstick to turn the volume up or down.", "Dica: abra o Guia Xbox e mova a alavanca\ndireita para aumentar ou diminuir o volume.") \
+    X(S_EXIT_TITLE,       "¿Salir de Configuración de Bluetooth?", "Exit Bluetooth Settings?", "Sair das Configurações de Bluetooth?") \
+    X(S_EXIT_BODY,        "Los controles y audífonos conectados seguirán\nfuncionando en segundo plano.", "Connected controllers and headsets keep\nworking in the background.", "Os controles e fones conectados continuam\nfuncionando em segundo plano.") \
+    X(S_EXIT_YES,         "Sí, salir", "Yes, exit", "Sim, sair") \
+    /* --- Devices --- */ \
+    X(S_SCAN_STRIP,       "Buscando dispositivos cercanos...", "Searching for nearby devices...", "Procurando dispositivos próximos...") \
+    X(S_SCAN_LEFT_FMT,    "%u s  •  %lu nuevos", "%u s  •  %lu new", "%u s  •  %lu novos") \
+    X(S_SCAN_PROMPT,      "Presiona X para buscar dispositivos nuevos", "Press X to search for new devices", "Pressione X para procurar novos dispositivos") \
+    X(S_DEV_COUNT_FMT,    "Dispositivos: %lu", "Devices: %lu", "Dispositivos: %lu") \
+    X(S_EMPTY_TITLE,      "No hay dispositivos en la lista", "No devices yet", "Nenhum dispositivo na lista") \
+    X(S_EMPTY_SUB,        "Pon tu control o audífonos en modo de emparejamiento y presiona X", "Put your controller or headset in pairing mode and press X", "Coloque o controle ou fone no modo de pareamento e pressione X") \
+    X(S_TAG_CONNECTED,    "CONECTADO", "CONNECTED", "CONECTADO") \
+    X(S_TAG_SAVED,        "GUARDADO", "SAVED", "SALVO") \
+    X(S_TAG_NEW,          "NUEVO", "NEW", "NOVO") \
+    X(S_TAG_CONNECTING,   "CONECTANDO", "CONNECTING", "CONECTANDO") \
+    X(S_TAG_FAILED,       "SIN RESPUESTA", "NO RESPONSE", "SEM RESPOSTA") \
+    X(S_BATT_FMT,         "%u%% de batería  •  %s", "%u%% battery  •  %s", "%u%% de bateria  •  %s") \
+    X(S_SIGNAL_FMT,       "%s  •  Señal %s", "%s  •  %s signal", "%s  •  Sinal %s") \
+    X(S_SIG_STRONG,       "fuerte", "strong", "forte") \
+    X(S_SIG_MED,          "media", "medium", "médio") \
+    X(S_SIG_WEAK,         "débil", "weak", "fraco") \
+    X(S_SAVED,            "Guardado", "Saved", "Salvo") \
+    X(S_RESOLVING,        "Buscando nombre...", "Getting name...", "Obtendo nome...") \
+    X(S_CONNECTING_FMT,   "Conectando...  %lu s", "Connecting...  %lu s", "Conectando...  %lu s") \
+    X(S_FAIL_HINT_SAVED,  "No respondió. Revisa que esté encendido y cerca.", "No response. Make sure it is on and nearby.", "Sem resposta. Verifique se está ligado e por perto.") \
+    X(S_FAIL_HINT_NEW,    "No respondió. Ponlo en modo de emparejamiento e intenta de nuevo.", "No response. Put it in pairing mode and try again.", "Sem resposta. Coloque no modo de pareamento e tente de novo.") \
+    X(S_CONN_OK_FMT,      "%.24s conectado", "%.24s connected", "%.24s conectado") \
+    X(S_CONN_FAIL,        "No se pudo conectar", "Could not connect", "Não foi possível conectar") \
+    X(S_FORGET_TITLE,     "¿Olvidar este dispositivo?", "Forget this device?", "Esquecer este dispositivo?") \
+    X(S_FORGET_BODY,      "Se borrará de la memoria y ya no se reconectará\nautomáticamente.", "It will be removed and will no longer\nreconnect automatically.", "Ele será removido e não vai mais se\nreconectar automaticamente.") \
+    X(S_FORGET_YES,       "Sí, olvidar", "Yes, forget", "Sim, esquecer") \
+    X(S_CONNECT,          "Conectar", "Connect", "Conectar") \
+    X(S_DISCONNECT,       "Desconectar", "Disconnect", "Desconectar") \
+    X(S_SEARCH,           "Buscar", "Search", "Procurar") \
+    X(S_STOP,             "Detener", "Stop", "Parar") \
+    X(S_FORGET,           "Olvidar", "Forget", "Esquecer") \
+    X(S_T_SCAN_STOP,      "Búsqueda detenida", "Search stopped", "Busca interrompida") \
+    X(S_T_SCAN_START,     "Buscando dispositivos (35 s)...", "Searching for devices (35 s)...", "Procurando dispositivos (35 s)...") \
+    X(S_T_AUDIO_OFF,      "Audífonos desconectados", "Headset disconnected", "Fone desconectado") \
+    X(S_T_DEV_OFF,        "Dispositivo desconectado", "Device disconnected", "Dispositivo desconectado") \
+    X(S_T_CONN_AUDIO,     "Conectando audífonos...", "Connecting headset...", "Conectando fone...") \
+    X(S_T_CONN_PAD,       "Conectando control...", "Connecting controller...", "Conectando controle...") \
+    X(S_T_FORGOTTEN,      "Dispositivo olvidado", "Device forgotten", "Dispositivo esquecido") \
+    /* --- Audio --- */ \
+    X(S_VOLUME,           "Volumen", "Volume", "Volume") \
+    X(S_AUD_ROW_MUTE,     "Silenciar audio", "Mute audio", "Silenciar áudio") \
+    X(S_AUD_ROW_GAME,     "Sonido de juegos y menús", "Game and menu sound", "Som de jogos e menus") \
+    X(S_AUD_ROW_TEST,     "Melodía de prueba", "Test melody", "Melodia de teste") \
+    X(S_AUD_ROW_DISC,     "Desconectar audífonos", "Disconnect headset", "Desconectar fone") \
+    X(S_ON,               "Activado", "On", "Ativado") \
+    X(S_OFF,              "Apagado", "Off", "Desativado") \
+    X(S_PLAYING,          "Sonando", "Playing", "Tocando") \
+    X(S_PLAY,             "Reproducir", "Play", "Tocar") \
+    X(S_ST_IDLE,          "Sin conexión", "Not connected", "Sem conexão") \
+    X(S_ST_CONNECTING,    "Conectando...", "Connecting...", "Conectando...") \
+    X(S_ST_STREAMING,     "Reproduciendo", "Playing", "Reproduzindo") \
+    X(S_NO_HEADSET,       "Sin audífonos", "No headset", "Sem fone") \
+    X(S_VOL_FMT,          "Volumen: %u%% %s", "Volume: %u%% %s", "Volume: %u%% %s") \
+    X(S_MUTED_PAREN,      "(Silenciado)", "(Muted)", "(Mudo)") \
+    X(S_AUD_DESC_0,       "Usa Izquierda y Derecha para ajustar qué tan\nfuerte suenan tus audífonos. Oirás un tono corto\nen cada paso.", "Use Left and Right to set how loud your\nheadset plays. You will hear a short tone\nat each step.", "Use Esquerda e Direita para ajustar o volume\ndo seu fone. Você ouvirá um tom curto\na cada passo.") \
+    X(S_AUD_DESC_1,       "Silencia o reactiva el sonido sin\ndesconectar los audífonos.", "Mute or unmute the sound without\ndisconnecting the headset.", "Silencie ou reative o som sem\ndesconectar o fone.") \
+    X(S_AUD_DESC_2,       "Envía el sonido de los juegos y del menú\nde la consola a tus audífonos.", "Sends game and console menu sound\nto your headset.", "Envia o som dos jogos e do menu do\nconsole para o seu fone.") \
+    X(S_AUD_DESC_3,       "Reproduce una melodía corta: primero suena\na la izquierda, luego a la derecha y al\nfinal en ambos lados.", "Plays a short melody: first on the left,\nthen on the right, and finally on\nboth sides.", "Toca uma melodia curta: primeiro à\nesquerda, depois à direita e por fim\nnos dois lados.") \
+    X(S_AUD_DESC_4,       "Desconecta los audífonos. Puedes volver a\nconectarlos desde Dispositivos Bluetooth.", "Disconnects the headset. You can connect\nit again from Bluetooth Devices.", "Desconecta o fone. Você pode conectá-lo\nde novo em Dispositivos Bluetooth.") \
+    X(S_SHORTCUTS_TITLE,  "Atajos en cualquier juego", "Shortcuts in any game", "Atalhos em qualquer jogo") \
+    X(S_SHORTCUTS_BODY,   "Abre la Guía Xbox y usa:\n• Palanca derecha arriba/abajo: volumen\n• Presionar palanca derecha: silenciar", "Open the Xbox Guide and use:\n• Right stick up/down: volume\n• Press right stick: mute", "Abra o Guia Xbox e use:\n• Alavanca direita cima/baixo: volume\n• Pressionar alavanca direita: silenciar") \
+    X(S_LEFT_RIGHT,       "Izq / Der", "Left / Right", "Esq / Dir") \
+    X(S_T_MELODY,         "Melodía: izquierda, derecha y ambos", "Melody: left, right, then both", "Melodia: esquerda, direita e ambos") \
+    /* --- Controllers --- */ \
+    X(S_PLAYER_FMT,       "Jugador %d", "Player %d", "Jogador %d") \
+    X(S_PLAYER_NAME_FMT,  "Jugador %d  •  %.28s", "Player %d  •  %.28s", "Jogador %d  •  %.28s") \
+    X(S_WIRELESS_PAD,     "Control inalámbrico", "Wireless controller", "Controle sem fio") \
+    X(S_CUSTOM_BTNS,      "Botones personalizados", "Custom buttons", "Botões personalizados") \
+    X(S_NORMAL_BTNS,      "Botones normales", "Default buttons", "Botões padrão") \
+    X(S_WIRED,            "Por cable", "Wired", "Com fio") \
+    X(S_WIRELESS,         "Inalámbrico", "Wireless", "Sem fio") \
+    X(S_NO_PAD,           "Sin control conectado", "No controller connected", "Nenhum controle conectado") \
+    X(S_TAG_CABLE,        "Cable", "Wired", "Cabo") \
+    X(S_AVAILABLE,        "Disponible", "Available", "Disponível") \
+    X(S_PADS_HINT,        "Presiona A para probar la vibración  •  Presiona X para probar los botones", "Press A to test vibration  •  Press X to test the buttons", "Pressione A para testar a vibração  •  Pressione X para testar os botões") \
+    X(S_TEST_RUMBLE,      "Probar vibración", "Test vibration", "Testar vibração") \
+    X(S_TEST_BUTTONS,     "Probar botones", "Test buttons", "Testar botões") \
+    X(S_T_RUMBLE,         "Vibración de prueba enviada", "Test vibration sent", "Vibração de teste enviada") \
+    X(S_NO_PAD_PORT,      "No hay control en este puerto", "No controller on this port", "Nenhum controle nesta porta") \
+    /* --- Button mapping --- */ \
+    X(S_PORT_LTRT,        "Puerto (LT/RT):", "Port (LT/RT):", "Porta (LT/RT):") \
+    X(S_IN_0,             "Cruceta arriba", "D-pad up", "Direcional cima") \
+    X(S_IN_1,             "Cruceta abajo", "D-pad down", "Direcional baixo") \
+    X(S_IN_2,             "Cruceta izquierda", "D-pad left", "Direcional esquerda") \
+    X(S_IN_3,             "Cruceta derecha", "D-pad right", "Direcional direita") \
+    X(S_IN_4,             "START", "START", "START") \
+    X(S_IN_5,             "BACK", "BACK", "BACK") \
+    X(S_IN_6,             "Palanca izquierda (clic)", "Left stick (click)", "Alavanca esquerda (clique)") \
+    X(S_IN_7,             "Palanca derecha (clic)", "Right stick (click)", "Alavanca direita (clique)") \
+    X(S_IN_8,             "LB", "LB", "LB") \
+    X(S_IN_9,             "RB", "RB", "RB") \
+    X(S_IN_10,            "Botón A", "A button", "Botão A") \
+    X(S_IN_11,            "Botón B", "B button", "Botão B") \
+    X(S_IN_12,            "Botón X", "X button", "Botão X") \
+    X(S_IN_13,            "Botón Y", "Y button", "Botão Y") \
+    X(S_IN_14,            "Gatillo LT", "LT trigger", "Gatilho LT") \
+    X(S_IN_15,            "Gatillo RT", "RT trigger", "Gatilho RT") \
+    X(S_IN_16,            "Botón Guía Xbox", "Xbox Guide button", "Botão Guia Xbox") \
+    X(S_DISABLED,         "Desactivado", "Disabled", "Desativado") \
+    X(S_ORIGINAL,         "Original", "Original", "Original") \
+    X(S_DEADZONE,         "Zona muerta", "Dead zone", "Zona morta") \
+    X(S_FLAG_0,           "Intercambiar palancas (izq. ↔ der.)", "Swap sticks (left ↔ right)", "Trocar alavancas (esq. ↔ dir.)") \
+    X(S_FLAG_1,           "Invertir palanca izq. horizontal", "Invert left stick horizontal", "Inverter alavanca esq. horizontal") \
+    X(S_FLAG_2,           "Invertir palanca izq. vertical", "Invert left stick vertical", "Inverter alavanca esq. vertical") \
+    X(S_FLAG_3,           "Invertir palanca der. horizontal", "Invert right stick horizontal", "Inverter alavanca dir. horizontal") \
+    X(S_FLAG_4,           "Invertir palanca der. vertical", "Invert right stick vertical", "Inverter alavanca dir. vertical") \
+    X(S_PRESET_0,         "Normal (Xbox)", "Standard (Xbox)", "Padrão (Xbox)") \
+    X(S_PRESET_1,         "Estilo Nintendo (A↔B, X↔Y)", "Nintendo style (A↔B, X↔Y)", "Estilo Nintendo (A↔B, X↔Y)") \
+    X(S_PRESET_2,         "Invertir gatillos (LB↔LT, RB↔RT)", "Swap triggers (LB↔LT, RB↔RT)", "Trocar gatilhos (LB↔LT, RB↔RT)") \
+    X(S_QUICK_CFG,        "CONFIGURACIÓN RÁPIDA [X]", "QUICK SETUP [X]", "CONFIGURAÇÃO RÁPIDA [X]") \
+    X(S_GENERIC_Q,        "¿Control genérico? Presiona LB:", "Generic controller? Press LB:", "Controle genérico? Pressione LB:") \
+    X(S_WIZARD_DESC,      "Inicia el asistente paso a paso para\nasignar todos los botones de una vez.", "Starts the step-by-step assistant to\nmap every button in one go.", "Inicia o assistente passo a passo para\nmapear todos os botões de uma vez.") \
+    X(S_REMAP_HELP,       "• A: cambiar solo el botón elegido\n• START: guardar cambios\n• Y: volver a los botones normales", "• A: change only the selected button\n• START: save changes\n• Y: restore default buttons", "• A: alterar só o botão escolhido\n• START: salvar alterações\n• Y: voltar aos botões padrão") \
+    X(S_WIZ_TITLE_FMT,    "Asistente de botones  (%d de %d)", "Button assistant  (%d of %d)", "Assistente de botões  (%d de %d)") \
+    X(S_WIZ_PROMPT,       "Presiona en tu control el botón que quieras usar como:", "On your controller, press the button to use as:", "No seu controle, pressione o botão para usar como:") \
+    X(S_WIZ_LISTEN_FMT,   "Escuchando el control del Jugador %d...", "Listening to Player %d's controller...", "Ouvindo o controle do Jogador %d...") \
+    X(S_WIZ_KEYS,         "START: omitir este botón    •    BACK: cancelar", "START: skip this button    •    BACK: cancel", "START: pular este botão    •    BACK: cancelar") \
+    X(S_CAPTURE_TITLE,    "Esperando botón...", "Waiting for a button...", "Aguardando botão...") \
+    X(S_CAPTURE_FMT,      "Presiona el botón o gatillo en el Jugador %d para \"%s\"", "Press the button or trigger on Player %d for \"%s\"", "Pressione o botão ou gatilho no Jogador %d para \"%s\"") \
+    X(S_ASSISTANT,        "Asistente", "Assistant", "Assistente") \
+    X(S_SAVE,             "Guardar", "Save", "Salvar") \
+    X(S_DEFAULT,          "Normal", "Default", "Padrão") \
+    X(S_T_WIZ_CANCEL,     "Asistente cancelado", "Assistant canceled", "Assistente cancelado") \
+    X(S_T_WIZ_DONE,       "¡Control configurado y guardado!", "Controller set up and saved!", "Controle configurado e salvo!") \
+    X(S_T_CAP_CANCEL,     "Captura cancelada", "Capture canceled", "Captura cancelada") \
+    X(S_T_CAPTURED,       "¡Botón asignado!", "Button assigned!", "Botão atribuído!") \
+    X(S_T_CONNECT_FIRST,  "Conecta primero tu control Bluetooth", "Connect your Bluetooth controller first", "Conecte seu controle Bluetooth primeiro") \
+    X(S_T_PRESET,         "Configuración rápida aplicada", "Quick setup applied", "Configuração rápida aplicada") \
+    X(S_T_NEED_PAD,       "Conecta un control en este puerto", "Connect a controller on this port", "Conecte um controle nesta porta") \
+    X(S_T_SAVED,          "Cambios guardados", "Changes saved", "Alterações salvas") \
+    X(S_T_RESET,          "Botones restablecidos", "Buttons restored", "Botões restaurados") \
+    /* --- Controller test --- */ \
+    X(S_TESTER_ANY,       "Usa cualquier control conectado", "Use any connected controller", "Use qualquer controle conectado") \
+    X(S_ACTIVE_PAD,       "Control activo", "Active controller", "Controle ativo") \
+    X(S_TESTER_HINT,      "Toca cualquier botón, gatillo o palanca: se ilumina en el control.", "Press any button, trigger or stick: it lights up on the controller.", "Toque qualquer botão, gatilho ou alavanca: ele acende no controle.") \
+    X(S_TESTER_EXIT,      "Mantén presionado B (1.5 s) para salir del probador", "Hold B (1.5 s) to leave the test", "Segure B (1,5 s) para sair do teste") \
+    X(S_HOLD_BACK,        "Mantener (1.5 s) para volver", "Hold (1.5 s) to go back", "Segure (1,5 s) para voltar") \
+    X(S_LEFT_STICK,       "Palanca izquierda", "Left stick", "Alavanca esquerda") \
+    X(S_RIGHT_STICK,      "Palanca derecha", "Right stick", "Alavanca direita") \
+    /* --- Options --- */ \
+    X(S_OPT_SFX,          "Sonidos del menú", "Menu sounds", "Sons do menu") \
+    X(S_OPT_ON,           "Activados", "On", "Ativados") \
+    X(S_OPT_OFF,          "Silencio", "Off", "Desativados") \
+    X(S_OPT_LANG,         "Idioma", "Language", "Idioma") \
+    X(S_LANG_AUTO,        "Automático", "Automatic", "Automático") \
+    X(S_OPT_SHORTCUTS,    "Atajos con la Guía Xbox", "Xbox Guide shortcuts", "Atalhos do Guia Xbox") \
+    X(S_OPT_ABOUT,        "Acerca de y créditos", "About and credits", "Sobre e créditos") \
+    X(S_OPT_QUIT,         "Salir al menú principal", "Return to dashboard", "Voltar ao menu principal") \
+    X(S_OPT_SFX_DESC,     "Activa o silencia los sonidos clásicos de Xbox 360\nal moverte por este menú.\n\nNo afecta el volumen de tus audífonos.", "Turn the classic Xbox 360 sounds on or off\nwhile you move through this menu.\n\nIt does not change your headset volume.", "Ative ou desative os sons clássicos do Xbox 360\nao navegar por este menu.\n\nNão altera o volume do seu fone.") \
+    X(S_OPT_LANG_DESC,    "Elige el idioma de este menú y de los avisos\nde la consola. En Automático se usa el\nidioma configurado en tu Xbox 360.", "Choose the language for this menu and the\nconsole notifications. Automatic uses the\nlanguage set on your Xbox 360.", "Escolha o idioma deste menu e dos avisos\ndo console. No Automático, é usado o\nidioma configurado no seu Xbox 360.") \
+    X(S_OPT_SC_INTRO,     "Funcionan dentro de cualquier juego:", "They work inside any game:", "Funcionam em qualquer jogo:") \
+    X(S_OPT_SC_BODY,      "• Palanca derecha arriba o abajo:\n  subir o bajar el volumen de los audífonos\n\n• Presionar la palanca derecha:\n  silenciar o reactivar el sonido\n\n• LB + RB + BACK (2 segundos):\n  buscar dispositivos nuevos", "• Right stick up or down:\n  turn the headset volume up or down\n\n• Press the right stick:\n  mute or unmute the sound\n\n• LB + RB + BACK (2 seconds):\n  search for new devices", "• Alavanca direita para cima ou para baixo:\n  aumentar ou diminuir o volume do fone\n\n• Pressionar a alavanca direita:\n  silenciar ou reativar o som\n\n• LB + RB + BACK (2 segundos):\n  procurar novos dispositivos") \
+    X(S_ABOUT_LINE,       "Blue360 v3.1 para Xbox 360", "Blue360 v3.1 for Xbox 360", "Blue360 v3.1 para Xbox 360") \
+    X(S_ABOUT_BY,         "Basado en BT360 de Tupapa2712\n(github.com/Tupapa2712/bt360).\nVersión adaptada por\nJuan Sebastian Rodríguez Casas\n(github.com/sebastian09781).", "Based on BT360 by Tupapa2712\n(github.com/Tupapa2712/bt360).\nAdapted version by\nJuan Sebastian Rodríguez Casas\n(github.com/sebastian09781).", "Baseado no BT360 de Tupapa2712\n(github.com/Tupapa2712/bt360).\nVersão adaptada por\nJuan Sebastian Rodríguez Casas\n(github.com/sebastian09781).") \
+    X(S_QR_HINT,          "Escanea el código QR para ver\nel proyecto en GitHub.", "Scan the QR code to see the\nproject on GitHub.", "Escaneie o código QR para ver\no projeto no GitHub.") \
+    X(S_ABOUT_ADAPTER_FMT,"Adaptador: %s  •  Guardados: %lu", "Adapter: %s  •  Saved: %lu", "Adaptador: %s  •  Salvos: %lu") \
+    X(S_NOT_DETECTED,     "No detectado", "Not detected", "Não detectado") \
+    X(S_CREDITS_TITLE,    "Créditos y proyectos base:", "Credits and base projects:", "Créditos e projetos base:") \
+    X(S_CREDITS_LIST,     "• BTstack (BlueKitchen) y BlueRetro\n• Trinculo54/XB360_DASH (menú Configuración)\n• JoaoCarlosPereira/xbox360-bluetooth\n• InvoxiPlayGames (UsbdSecPatch)\n• EinTim23 (hiddriver360)\n• Material Design Icons y Simple Icons\n• Dibujo del control: Grumbel (Open Clip Art, CC0)","• BTstack (BlueKitchen) and BlueRetro\n• Trinculo54/XB360_DASH (Settings menu)\n• JoaoCarlosPereira/xbox360-bluetooth\n• InvoxiPlayGames (UsbdSecPatch)\n• EinTim23 (hiddriver360)\n• Material Design Icons and Simple Icons\n• Controller drawing: Grumbel (Open Clip Art, CC0)","• BTstack (BlueKitchen) e BlueRetro\n• Trinculo54/XB360_DASH (menu Configurações)\n• JoaoCarlosPereira/xbox360-bluetooth\n• InvoxiPlayGames (UsbdSecPatch)\n• EinTim23 (hiddriver360)\n• Material Design Icons e Simple Icons\n• Desenho do controle: Grumbel (Open Clip Art, CC0)")\
+    X(S_OPT_QUIT_DESC,    "Cierra Configuración de Bluetooth y regresa\na tu menú principal.", "Closes Bluetooth Settings and returns to\nyour dashboard.", "Fecha as Configurações de Bluetooth e volta\nao seu menu principal.") \
+    X(S_T_SFX_ON,         "Sonidos activados", "Sounds on", "Sons ativados") \
+    X(S_T_SFX_OFF,        "Sonidos silenciados", "Sounds off", "Sons desativados") \
+    X(S_OPT_PREF_AUDIO,   "Audífonos al encender", "Headset at power-on", "Fone ao ligar") \
+    X(S_PREF_AUTO,        "Automático (el último usado)", "Automatic (last used)", "Automático (o último usado)") \
+    X(S_OPT_PREF_DESC,    "Elige qué audífonos intenta conectar primero\nla consola al encenderse. En Automático se\nusan los últimos que estuvieron conectados.", "Choose which headset the console tries to\nconnect first when it turns on. Automatic\nuses the last one that was connected.", "Escolha qual fone o console tenta conectar\nprimeiro ao ligar. No Automático, é usado\no último que esteve conectado.") \
+    X(S_OPT_AUTORC,       "Reconectar audífonos solos", "Auto-reconnect headsets", "Reconectar fones sozinho") \
+    X(S_OPT_AUTORC_TITLE, "Reconectar audífonos automáticamente", "Reconnect headsets automatically", "Reconectar fones automaticamente") \
+    X(S_OPT_YES,          "Sí", "Yes", "Sim") \
+    X(S_OPT_NO,           "No", "No", "Não") \
+    X(S_OPT_AUTORC_DESC,  "Con Sí, la consola busca tus audífonos\nguardados cada cierto tiempo hasta encontrarlos.\n\nCon No, solo se conectan cuando los enciendes\no cuando los eliges en Audio. Úsalo si tienes\nvarios audífonos y no quieres que se cambien solos.", "With Yes, the console keeps looking for your\nsaved headsets until it finds one.\n\nWith No, they only connect when you turn\nthem on or pick them in Audio. Use it if you\nhave several headsets and want no surprises.", "Com Sim, o console procura seus fones salvos\nde tempos em tempos até encontrá-los.\n\nCom Não, eles só conectam quando você os liga\nou os escolhe em Áudio. Use se você tem vários\nfones e não quer que troquem sozinhos.")
+
+#define BT360_STR_ENUM(id, es, en, pt) id,
+#define BT360_STR_ROW(id, es, en, pt)  { es, en, pt },
 
 typedef enum _BT360_STR_ID {
-    S_TAB_PADS = 0,
-    S_TAB_BT,
-    S_TAB_REMAP,
-    S_TAB_AUDIO,
-    S_SUB_PADS,
-    S_SUB_BT,
-    S_SUB_REMAP,
-    S_SUB_AUDIO,
-    S_PLUGIN_ACTIVE,
-    S_PLUGIN_INACTIVE,
-    S_BT_OK,
-    S_NO_BT,
-    S_PADS_COUNT,
-    S_AUDIO_IDLE,
-    S_SWITCH_BLADE,
-    S_BT_ADAPTER,
-    S_CONNECTED,
-    S_DISCONNECTED,
-    S_PAIRED_AUTO,
-    S_BT_AUDIO_TITLE,
-    S_VOL_LINE,
-    S_MUTED,
-    S_SOUND_ON,
-    S_ACTIVE_PORTS,
-    S_PLAYER,
-    S_COMPAT_PAD,
-    S_PORT_AVAIL,
-    S_NATIVE_PAD,
-    S_HINT_RUMBLE,
-    S_HINT_THEME,
-    S_HINT_LANG,
-    S_HINT_BLADE,
-    S_HINT_SCAN,
-    S_HINT_CONNECT,
-    S_HINT_AUDIO,
-    S_HINT_DISCONN,
-    S_HINT_FORGET,
-    S_SCANNING_BANNER,
-    S_SCAN_PROMPT,
-    S_NO_DEVICES,
-    S_NO_DEVICES_SUB,
-    S_RESOLVING_NAME,
-    S_TAG_AUDIO,
-    S_TAG_PAD,
-    S_PAIRED_BADGE,
-    S_AVAIL_BADGE,
-    S_PORT_LABEL,
-    S_NO_PAD_PORT,
-    S_LIVE_TESTER,
-    S_QUICK_PRESET,
-    S_DEADZONE,
-    S_YES,
-    S_NO,
-    S_CAPTURE_TITLE,
-    S_CAPTURE_SUB,
-    S_HINT_CAPTURE,
-    S_HINT_CHANGE,
-    S_HINT_PRESET,
-    S_HINT_SAVE,
-    S_HINT_RESET,
-    S_NO_AUDIO_DEV,
-    S_AUDIO_VOL,
-    S_AUDIO_MUTE,
-    S_AUDIO_MUTE_ON,
-    S_AUDIO_MUTE_OFF,
-    S_AUDIO_MEC,
-    S_AUDIO_TONE,
-    S_AUDIO_TEST_BTN,
-    S_AUDIO_DISCONN,
-    S_HINT_TOGGLE,
-    S_HINT_VOL,
-    S_FOOTER_RIGHT,
-    S_DISABLED,
-    S_ST_IDLE,
-    S_ST_CONNECTING,
-    S_ST_CONNECTED,
-    S_ST_STREAMING,
-    S_TOAST_RUMBLE,
-    S_TOAST_THEME,
-    S_TOAST_LANG,
-    S_TOAST_SCAN_STOP,
-    S_TOAST_SCAN_START,
-    S_TOAST_CONN_AUDIO,
-    S_TOAST_CONN_PAD,
-    S_TOAST_FORGET,
-    S_TOAST_SAVED,
-    S_TOAST_PRESET,
-    S_TOAST_RESET,
-    S_TOAST_TONE,
-    S_TOAST_AUDIO_DISC,
-    S_TOAST_CAPTURED,
-    S_TOAST_CAP_CANCEL,
+    BT360_STRINGS(BT360_STR_ENUM)
     S_COUNT
 } BT360_STR_ID;
 
-static const char* const g_langCodes[LANG_COUNT] = { "EN", "ES", "PT", "FR" };
-static const char* const g_langNames[LANG_COUNT] = { "English", "Espa\xC3\xB1ol", "Portugues", "Francais" };
-
-static const char* const g_str[LANG_COUNT][S_COUNT] = {
-    /* 0: ENGLISH (Default) */
-    {
-        "Controllers", "Bluetooth", "Remap", "BT Audio",
-        "Ports 1-4", "Scan & Pair", "Buttons & Sticks", "A2DP & Volume",
-        "BLADES XBLA", "PLUGIN INACTIVE", "BT OK", "NO BT", "Pads: %u/4", "Audio idle", "Switch Blade",
-        "Bluetooth Adapter", "CONNECTED", "DISCONNECTED", "Paired: %u  -  Auto-reconnect ON",
-        "Wireless A2DP Audio", "Volume: %u%%  -  %s", "Muted", "Sound active",
-        "Active Controller Ports (XInput 1 - 4)", "Player %d", "Compatible Pad", "Port available", "(or native Xbox 360 pad)",
-        "Test rumble", "Theme: %s", "Lang: EN", "Switch Blade",
-        "Scan", "Connect", "Force Audio", "Disconnect", "Forget",
-        "Scanning BT controllers & audio (GIAC + LIAC + BLE)...  %u s",
-        "Put your controller, headphones or speaker in pairing mode & press X",
-        "No devices detected yet", "Press X to start a full scan (controllers & audio)",
-        "Resolving name...", "AUDIO", "PAD", "PAIRED", "Available",
-        "Port [LT/RT]:", "No pad on port", "Live Visual Tester", "Quick preset (press X):",
-        "Deadzone", "YES", "NO",
-        "Press physical button (or Guide)...", "Mapping output for: %s  -  Wait 5s to cancel",
-        "Capture", "Change", "Preset", "Save", "Reset",
-        "No speaker / headphones connected", "Volume: %u%%", "Mute Audio", "MUTED", "ACTIVE",
-        "System Audio Capture (Kernel MEC)", "Test audio (440 Hz tone, 2 seconds)", "TEST",
-        "Disconnect audio device", "Toggle / Run", "Adjust Volume",
-        "LB/RB Blade  -  BK+ST Exit", "Disabled",
-        "Idle", "Connecting...", "Connected", "Streaming SBC",
-        "Test rumble sent.", "Theme: %s (saved)", "Language: English (saved)", "Scan stopped.", "Scanning Bluetooth (35 s)...",
-        "Connecting Bluetooth audio...", "Connecting controller...", "Device forgotten.",
-        "Profile saved to /Hdd1/bt360_maps.bin", "Preset applied and saved.", "Profile reset to default.",
-        "Playing 440 Hz tone (2 seconds)...", "Bluetooth audio disconnected.",
-        "Button captured. Press START to save.", "Capture cancelled (timeout)."
-    },
-    /* 1: SPANISH */
-    {
-        "Mandos", "Bluetooth", "Mapear", "Audio BT",
-        "Puertos 1-4", "Buscar / Red", "Botones y Ejes", "A2DP y Vol",
-        "BLADES XBLA", "PLUGIN INACTIVO", "BT OK", "SIN BT", "Mandos: %u/4", "Audio inactivo", "Cambiar Blade",
-        "Adaptador Bluetooth", "CONECTADO", "DESCONECTADO", "Emparejados: %u  -  Auto-reconexi\xC3\xB3n ON",
-        "Audio Inal\xC3\xA1mbrico A2DP", "Volumen: %u%%  -  %s", "Silenciado", "Sonido activo",
-        "Puertos de Mandos Activos (XInput 1 - 4)", "Jugador %d", "Mando Compatible", "Puerto disponible", "(o mando Xbox 360 nativo)",
-        "Probar vibraci\xC3\xB3n", "Tema: %s", "Idioma: ES", "Cambiar Blade",
-        "Escanear", "Conectar", "Forzar Audio", "Desconectar", "Olvidar",
-        "Buscando mandos y audio BT (GIAC + LIAC + BLE)...  %u s",
-        "Pon tu mando o audio en modo emparejamiento y pulsa X",
-        "No hay dispositivos detectados todav\xC3\xAD""a", "Pulsa X para iniciar un escaneo completo (mandos y audio)",
-        "Resolviendo nombre...", "AUDIO", "MANDO", "EMPAREJADO", "Disponible",
-        "Puerto [LT/RT]:", "Sin mando en puerto", "Probador Visual en Vivo", "Preset r\xC3\xA1pido (pulsa X):",
-        "Zona muerta (Deadzone)", "SI", "NO",
-        "Presiona el bot\xC3\xB3n f\xC3\xADsico (o Gu\xC3\xAD""a)...", "Mapeando salida para: %s  -  Espera 5s para cancelar",
-        "Capturar", "Cambiar", "Preset", "Guardar", "Reset",
-        "Sin altavoz / aud\xC3\xAD""fonos conectados", "Volumen: %u%%", "Silenciar (Mute)", "MUDO", "ACTIVO",
-        "Captura de audio del sistema (MEC)", "Probar audio (tono 440 Hz, 2 segundos)", "PROBAR",
-        "Desconectar dispositivo de audio", "Activar / Alternar", "Ajustar Volumen",
-        "LB/RB Blade  -  BK+ST Salir", "Desactivado",
-        "Sin audio", "Conectando...", "Conectado", "Reproduciendo SBC",
-        "Vibraci\xC3\xB3n de prueba enviada.", "Tema: %s (guardado)", "Idioma: Espa\xC3\xB1ol (guardado)", "Escaneo detenido.", "Buscando dispositivos BT (35 s)...",
-        "Conectando audio Bluetooth...", "Conectando mando...", "Dispositivo olvidado.",
-        "Perfil guardado en /Hdd1/bt360_maps.bin", "Preset aplicado y guardado.", "Perfil restablecido a est\xC3\xA1ndar.",
-        "Reproduciendo tono 440 Hz (2 s)...", "Audio Bluetooth desconectado.",
-        "Bot\xC3\xB3n capturado. Pulsa START para guardar.", "Captura cancelada (tiempo agotado)."
-    },
-    /* 2: PORTUGUESE */
-    {
-        "Controles", "Bluetooth", "Mapear", "Audio BT",
-        "Portas 1-4", "Buscar / Parear", "Botoes e Eixos", "A2DP e Vol",
-        "BLADES XBLA", "PLUGIN INATIVO", "BT OK", "SEM BT", "Controles: %u/4", "Audio inativo", "Trocar Blade",
-        "Adaptador Bluetooth", "CONECTADO", "DESCONECTADO", "Pareados: %u  -  Auto-reconexao ON",
-        "Audio Sem Fio A2DP", "Volume: %u%%  -  %s", "Mudo", "Som ativo",
-        "Portas de Controles Ativas (XInput 1 - 4)", "Jogador %d", "Controle Compativel", "Porta disponivel", "(ou controle Xbox 360 nativo)",
-        "Testar vibracao", "Tema: %s", "Idioma: PT", "Trocar Blade",
-        "Buscar", "Conectar", "Forcar Audio", "Desconectar", "Esquecer",
-        "Buscando controles e audio BT (GIAC + LIAC + BLE)...  %u s",
-        "Coloque o controle ou fone em modo pareamento e aperte X",
-        "Nenhum dispositivo detectado ainda", "Aperte X para iniciar uma busca completa (controles e audio)",
-        "Resolvendo nome...", "AUDIO", "CONTROLE", "PAREADO", "Disponivel",
-        "Porta [LT/RT]:", "Sem controle na porta", "Testador Visual ao Vivo", "Preset rapido (aperte X):",
-        "Zona morta (Deadzone)", "SIM", "NAO",
-        "Aperte o botao fisico (ou Guia)...", "Mapeando saida para: %s  -  Aguarde 5s para cancelar",
-        "Capturar", "Alterar", "Preset", "Salvar", "Reset",
-        "Nenhum fone / caixa conectado", "Volume: %u%%", "Silenciar (Mudo)", "MUDO", "ATIVO",
-        "Captura de audio do sistema (MEC)", "Testar audio (tom 440 Hz, 2 segundos)", "TESTAR",
-        "Desconectar dispositivo de audio", "Ativar / Alternar", "Ajustar Volume",
-        "LB/RB Blade  -  BK+ST Sair", "Desativado",
-        "Inativo", "Conectando...", "Conectado", "Transmitindo SBC",
-        "Vibracao de teste enviada.", "Tema: %s (salvo)", "Idioma: Portugues (salvo)", "Busca parada.", "Buscando dispositivos BT (35 s)...",
-        "Conectando audio Bluetooth...", "Conectando controle...", "Dispositivo esquecido.",
-        "Perfil salvo em /Hdd1/bt360_maps.bin", "Preset aplicado e salvo.", "Perfil restaurado ao padrao.",
-        "Tocando tom 440 Hz (2 segundos)...", "Audio Bluetooth desconectado.",
-        "Botao capturado. Aperte START para salvar.", "Captura cancelada (tempo esgotado)."
-    },
-    /* 3: FRENCH */
-    {
-        "Manettes", "Bluetooth", "Mapper", "Audio BT",
-        "Ports 1-4", "Scanner", "Boutons & Sticks", "A2DP & Vol",
-        "BLADES XBLA", "PLUGIN INACTIF", "BT OK", "SANS BT", "Manettes: %u/4", "Audio inactif", "Changer Blade",
-        "Adaptateur Bluetooth", "CONNECTE", "DECONNECTE", "Appaires: %u  -  Auto-reconnexion ON",
-        "Audio Sans Fil A2DP", "Volume: %u%%  -  %s", "Muet", "Son actif",
-        "Ports Manettes Actifs (XInput 1 - 4)", "Joueur %d", "Manette Compatible", "Port disponible", "(ou manette Xbox 360 native)",
-        "Tester vibration", "Theme: %s", "Langue: FR", "Changer Blade",
-        "Scanner", "Connecter", "Forcer Audio", "Deconnecter", "Oublier",
-        "Recherche manettes & audio BT (GIAC + LIAC + BLE)...  %u s",
-        "Mettez votre manette ou casque en appairage et appuyez sur X",
-        "Aucun appareil detecte", "Appuyez sur X pour lancer un scan complet (manettes & audio)",
-        "Resolution du nom...", "AUDIO", "MANETTE", "APPAIRE", "Disponible",
-        "Port [LT/RT]:", "Aucune manette sur port", "Testeur Visuel en Direct", "Preset rapide (touche X):",
-        "Zone morte (Deadzone)", "OUI", "NON",
-        "Appuyez sur le bouton physique (ou Guide)...", "Mapping pour: %s  -  Attendez 5s pour annuler",
-        "Capturer", "Changer", "Preset", "Sauver", "Reset",
-        "Aucun casque / enceinte connecte", "Volume: %u%%", "Couper le son (Muet)", "MUET", "ACTIF",
-        "Capture audio systeme (Kernel MEC)", "Tester l'audio (ton 440 Hz, 2 secondes)", "TESTER",
-        "Deconnecter l'appareil audio", "Activer / Basculer", "Regler Volume",
-        "LB/RB Blade  -  BK+ST Quitter", "Desactive",
-        "Inactif", "Connexion...", "Connecte", "Diffusion SBC",
-        "Test de vibration envoye.", "Theme: %s (enregistre)", "Langue: Francais (enregistre)", "Scan arrete.", "Recherche Bluetooth (35 s)...",
-        "Connexion audio Bluetooth...", "Connexion de la manette...", "Appareil oublie.",
-        "Profil enregistre dans /Hdd1/bt360_maps.bin", "Preset applique et enregistre.", "Profil reinitialise.",
-        "Lecture ton 440 Hz (2 secondes)...", "Audio Bluetooth deconnecte.",
-        "Bouton capture. Appuyez sur START pour sauver.", "Capture annulee (delai depasse)."
-    }
+static const char* const g_strTab[S_COUNT][3] = {
+    BT360_STRINGS(BT360_STR_ROW)
 };
+
+/* Active language column: 0 = Español, 1 = English, 2 = Português (set by lang_apply() in main.c) */
+static int g_lang = 0;
+#define L(id) (g_strTab[(id)][g_lang])
 
 #endif /* BT360_MANAGER_LANG_H */

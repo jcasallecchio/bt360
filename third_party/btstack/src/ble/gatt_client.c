@@ -1981,6 +1981,12 @@ static void gatt_client_run(void){
         gatt_client_t * gatt_client = (gatt_client_t *) it;
         switch (gatt_client->bearer_type){
             case ATT_BEARER_UNENHANCED_LE:
+                // BT360 FIX: skip stale contexts whose HCI connection is gone. Otherwise can_send(handle)=false ->
+                // request_can_send_now_event() -> l2cap (handle-agnostic LE buffer check) fires again -> endless loop,
+                // and the 'return' below would also starve every other GATT client.
+                if (hci_connection_for_handle(gatt_client->con_handle) == NULL) {
+                    continue;
+                }
 #ifdef ENABLE_GATT_OVER_EATT
                 btstack_linked_list_iterator_init(&it_eatt, &gatt_client->eatt_clients);
                 while (btstack_linked_list_iterator_has_next(&it_eatt)) {
@@ -3716,10 +3722,12 @@ uint8_t gatt_client_request_to_send_gatt_query(btstack_context_callback_registra
 }
 
 uint8_t gatt_client_remove_gatt_query(btstack_context_callback_registration_t * callback_registration, hci_con_handle_t con_handle){
-    gatt_client_t * gatt_client;
-    uint8_t status = gatt_client_provide_context_for_handle(con_handle, &gatt_client);
-    if (status != ERROR_CODE_SUCCESS){
-        return status;
+    // BT360 FIX: do NOT use gatt_client_provide_context_for_handle() here, it CREATES a context when none exists.
+    // On HCI_EVENT_DISCONNECTION_COMPLETE the gatt_client handler runs first and frees the context; hids_host_finalize()
+    // then lands here while the hci_connection still exists, which re-created a stale context for a dead handle.
+    gatt_client_t * gatt_client = gatt_client_get_context_for_handle(con_handle);
+    if (gatt_client == NULL){
+        return ERROR_CODE_UNKNOWN_CONNECTION_IDENTIFIER;
     }
     (void)btstack_linked_list_remove(&gatt_client->query_requests, (btstack_linked_item_t*) callback_registration);
     return ERROR_CODE_SUCCESS;

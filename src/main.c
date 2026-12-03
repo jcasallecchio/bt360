@@ -7,19 +7,31 @@
 #include "hci_transport_xb360.h"
 #include "btstack_port_xb360.h"
 
-#define BT360_VERSION_STR "0.4.0-phase2b-3"
+#define BT360_VERSION_STR "3.0.0-custom-offline"
 
-static volatile BOOL g_workerRunning = FALSE;
+static volatile BOOL g_workerRunning    = FALSE;
+static volatile BOOL g_workerEventReady = FALSE;
+__declspec(align(16)) static BYTE g_workerWakeEvent[32];
+
+VOID BtWorker_Wake(VOID) {
+    if (g_workerEventReady) {
+        KeSetEvent(g_workerWakeEvent, 0, FALSE);
+    }
+}
 
 static VOID BtWorkerThread(PVOID Param) {
-    LARGE_INTEGER_K sleep1ms;
-    LARGE_INTEGER_K sleep2ms;
+    LARGE_INTEGER_K waitFallback;
     DWORD           lastLogFlushTick = 0;
+    BOOL            wasStreaming     = FALSE;
     (void)Param;
 
-    /* 1 ms tick while streaming A2DP audio (silky smooth SBC cadence), 2 ms otherwise */
-    sleep1ms.QuadPart = -10000LL;
-    sleep2ms.QuadPart = -20000LL;
+    /* Auto-reset SynchronizationEvent (Type = 1) -> sub-0.2 ms event-driven wakeup from USB/MEC/IPC! */
+    memset(g_workerWakeEvent, 0, sizeof(g_workerWakeEvent));
+    KeInitializeEvent(g_workerWakeEvent, 1u, FALSE);
+    g_workerEventReady = TRUE;
+
+    /* 10 ms fallback timeout when idle; instant (<0.2 ms) wakeup via BtWorker_Wake() on any packet/audio frame */
+    waitFallback.QuadPart = -100000LL;
 
     BtLog_Init();
     BtLog_Printf("============================================================");
@@ -31,7 +43,11 @@ static VOID BtWorkerThread(PVOID Param) {
                      (unsigned)XboxKrnlVersion->Build,
                      (unsigned)XboxKrnlVersion->Qfe);
     }
-    BtLog_Printf("Arquitectura: BTstack estatico (Classic HID + BLE HOGP) | Cero CRT en DISPATCH_LEVEL.");
+    BtLog_Printf("Arquitectura: BTstack event-driven (Classic HID + BLE HOGP + BAS + A2DP/AVRCP) | Cero CRT en DISPATCH_LEVEL.");
+
+    /* Apply UsbdSecPatch & register USB driver immediately (before bootWait) without resetting USB/Wi-Fi */
+    BtRemap_Init();
+    BtUsb_RegisterDriver();
 
     /* Wait briefly for XAM to finish boot initialization before installing XInput/XAM hooks */
     {
@@ -40,29 +56,32 @@ static VOID BtWorkerThread(PVOID Param) {
         KeDelayExecutionThread(0, FALSE, &bootWait);
     }
 
-    BtRemap_Init();
     BtXInput_Init();
     BtHost_Init();
-    BtUsb_RegisterDriver();
     BtLog_FlushToDisk();
 
     while (g_workerRunning) {
         DWORD now = GetTickCount();
+        BOOL  streaming;
 
         BtUsb_PollPassive();
         BtPort_RunLoopTick();
         BtHost_TickPassive();
 
-        /* Flush log ring buffer to /Hdd1/bt360.log: every 15000 ms while streaming A2DP (avoids SATA HDD stalls!), 1000 ms otherwise */
-        {
-            DWORD flushInterval = (BtAudio_GetState() == BT360_AUDIO_STATE_STREAMING) ? 15000u : 1000u;
-            if (now - lastLogFlushTick >= flushInterval) {
+        /*
+         * NEVER flush bt360.log to SATA HDD while actively streaming A2DP audio (avoids 300ms stalls!).
+         * Flush cleanly when idle/connecting (every 1500 ms) and immediately when streaming stops.
+         */
+        streaming = (BtAudio_GetState() == BT360_AUDIO_STATE_STREAMING) ? TRUE : FALSE;
+        if (!streaming) {
+            if (wasStreaming || (now - lastLogFlushTick) >= 1500u) {
                 lastLogFlushTick = now;
                 BtLog_FlushToDisk();
             }
         }
+        wasStreaming = streaming;
 
-        KeDelayExecutionThread(0, FALSE, (BtAudio_GetState() == BT360_AUDIO_STATE_STREAMING) ? &sleep1ms : &sleep2ms);
+        KeWaitForSingleObject(g_workerWakeEvent, 0u, 0u, FALSE, &waitFallback);
     }
 }
 

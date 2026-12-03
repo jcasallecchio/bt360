@@ -33,10 +33,13 @@ BOOL BtHid_ParseReport(
     BOOL*           outGuide
 );
 
-/* Build rumble output reports (returns payload length, or 0 if unsupported) */
-uint16_t BtHid_BuildDs4Rumble(uint8_t* outBuf, uint16_t cap, uint8_t left, uint8_t right);
+/* Extract controller battery percentage + charging bit from Classic HID reports (BT360_BATT_UNKNOWN if N/A) */
+uint8_t BtHid_ExtractBattery(BT360_PAD_TYPE padType, const uint8_t* report, uint16_t reportLen);
+
+/* Build rumble/LED output reports (returns payload length, or 0 if unsupported) */
+uint16_t BtHid_BuildDs4Rumble(uint8_t* outBuf, uint16_t cap, uint8_t playerIndex, uint8_t left, uint8_t right);
 uint16_t BtHid_BuildDs4UsbRumble(uint8_t* outBuf, uint16_t cap, uint8_t left, uint8_t right);
-uint16_t BtHid_BuildDualSenseRumble(uint8_t* outBuf, uint16_t cap, uint8_t left, uint8_t right);
+uint16_t BtHid_BuildDualSenseRumble(uint8_t* outBuf, uint16_t cap, uint8_t playerIndex, uint8_t left, uint8_t right);
 uint16_t BtHid_BuildDualSenseUsbRumble(uint8_t* outBuf, uint16_t cap, uint8_t left, uint8_t right);
 uint16_t BtHid_BuildDs3LedRumble(uint8_t* outBuf, uint16_t cap, uint8_t playerIndex, uint8_t left, uint8_t right);
 uint16_t BtHid_BuildXboxBleRumble(uint8_t* outBuf, uint16_t cap, uint8_t left, uint8_t right);

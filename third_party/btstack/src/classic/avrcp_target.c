@@ -1175,7 +1175,7 @@ static void avrcp_handle_l2cap_data_packet_for_signaling_connection(avrcp_connec
                         return;
                     }
 
-                    connection->target_scope = packet[pos++];
+                    connection->target_scope = (avrcp_browsing_scope_t)packet[pos++];
                     if (connection->target_scope >= AVRCP_BROWSING_RFU){
                         avrcp_target_response_vendor_dependent_reject(connection, pdu_id, AVRCP_STATUS_INVALID_PARAMETER);
                         return;
@@ -1201,7 +1201,7 @@ static void avrcp_handle_l2cap_data_packet_for_signaling_connection(avrcp_connec
                         return;
                     }
 
-                    connection->target_scope = packet[pos++];
+                    connection->target_scope = (avrcp_browsing_scope_t)packet[pos++];
                     if (connection->target_scope >= AVRCP_BROWSING_RFU){
                         avrcp_target_response_vendor_dependent_reject(connection, pdu_id, AVRCP_STATUS_INVALID_PARAMETER);
                         return;

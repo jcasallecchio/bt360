@@ -10,6 +10,7 @@
  * ============================================================================ */
 void bt360_btstack_assert_failed(const char* file, int line) {
     BtLog_Printf("BTSTACK ASSERT: %s:%d", file ? file : "?", line);
+    BtLog_FlushToDisk();
 }
 
 /* ============================================================================
@@ -293,8 +294,17 @@ static int tlv_store_tag(void* context, uint32_t tag, const uint8_t* data, uint3
     }
 
     if (freeIdx == BT_TLV_MAX_ENTRIES) {
-        /* Evict oldest slot 0 if completely full */
-        freeIdx = 0;
+        /* Evict first non-identity slot (NEVER evict SMER/SMIR local BLE root keys!) */
+        for (i = 0; i < BT_TLV_MAX_ENTRIES; i++) {
+            uint32_t existingTag = g_tlvFile.entries[i].tag;
+            if (existingTag != 0x534D4552u && existingTag != 0x534D4952u) {
+                freeIdx = i;
+                break;
+            }
+        }
+        if (freeIdx == BT_TLV_MAX_ENTRIES) {
+            freeIdx = 0;
+        }
     }
 
     g_tlvFile.entries[freeIdx].inUse = 1;

@@ -18,8 +18,9 @@ BOOL BtXInput_Init(VOID);
 int  BtXInput_AttachSlot(uint8_t* outUserIndex);
 VOID BtXInput_DetachSlot(int slot);
 
-/* Associate device metadata (BD_ADDR or USB VID:PID, type, name) for remap & IPC */
+/* Associate device metadata (BD_ADDR or USB VID:PID, type, name) & live battery info for remap & IPC */
 VOID BtXInput_SetSlotMeta(int slot, const uint8_t deviceId[6], BOOL isUsb, uint8_t padType, const char* name);
+VOID BtXInput_SetSlotBattery(int slot, uint8_t batteryInfo);
 
 /* Update latest gamepad state + guide button press from BTstack HID/BLE or USB HID report */
 VOID BtXInput_UpdateState(int slot, const XINPUT_GAMEPAD* gamepad, BOOL guidePressed);
@@ -35,12 +36,13 @@ VOID BtXInput_TickTestRumble(VOID);
 
 /* Native Xbox 360 toast notification via XNotifyQueueUI (xam ord 656) */
 VOID BtXInput_Notify(const WCHAR* message);
+VOID BtXInput_NotifyAscii(const char* ascii);
 
-/* Check if LB + RB + BACK is held for >= 2000 ms on any connected Xbox 360 controller */
+/* Check if LB + RB + BACK is held for >= 2000 ms while Xbox Guide is open (0% in-game leak!) */
 BOOL BtXInput_PollQuickScanCombo(VOID);
 
-/* Global in-game / in-app audio hotkeys (works in games, Aurora, YouTube, etc.):
- * Hold LB + RB + DPAD_UP (+10%), DPAD_DOWN (-10%), DPAD_LEFT/RIGHT (Mute toggle).
+/* Guide-open-only audio volume control (XamIsUIActive ord 748, 0% game interference!):
+ * Open Xbox Guide -> Right Stick Up (+5%), Right Stick Down (-5%), Right Stick Click (Mute).
  * Returns: 0 = none, 1 = Vol Up, -1 = Vol Down, 2 = Toggle Mute */
 int  BtXInput_PollAudioHotkey(VOID);
 

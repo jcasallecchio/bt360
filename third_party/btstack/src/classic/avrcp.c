@@ -1138,7 +1138,7 @@ void avrcp_init(void){
     avrcp_connections = NULL;
     if (avrcp_l2cap_service_registered) return;
 
-    int status = l2cap_register_service(&avrcp_packet_handler, BLUETOOTH_PSM_AVCTP, 0xffff, gap_get_security_level());
+    int status = l2cap_register_service(&avrcp_packet_handler, BLUETOOTH_PSM_AVCTP, 0xffff, LEVEL_2);
     if (status != ERROR_CODE_SUCCESS) return;
     avrcp_l2cap_service_registered = true;
 }
