@@ -519,7 +519,8 @@ int BtXInput_AttachSlot(uint8_t* outUserIndex) {
         g_pads[slot].active   = FALSE;
         g_pads[slot].xamBound = FALSE;
         KfReleaseSpinLock(&g_padLock, oldIrql);
-        g_fnUserBindDevice(BT_VIRTUAL_UID_BASE + (DWORD)slot, ctx, 0u, 1u, NULL);
+        /* never NULL as param 5: XamUserBindDeviceCallback writes the user there (froze the console) */
+        g_fnUserBindDevice(BT_VIRTUAL_UID_BASE + (DWORD)slot, ctx, 0u, 1u, &assignedUser);
         return -1;
     }
 
