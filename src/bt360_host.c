@@ -1392,6 +1392,26 @@ static void hci_packet_handler(uint8_t packet_type, uint16_t channel, uint8_t* p
     event = hci_event_packet_get_type(packet);
 
     switch (event) {
+        case HCI_EVENT_COMMAND_COMPLETE: {
+            /*
+             * CSR8510 can be left scanning while BTstack believes the scan is off. Then LE Set Scan
+             * Parameters/Enable return Command Disallowed and the stale scan keeps its duplicate filter,
+             * which already saw the pad -> its adverts are never reported and it never reconnects.
+             * gap_stop_scan() makes BTstack send a real disable (it marked the scan active before the
+             * failed enable), and the tick restarts a fresh scan shortly after.
+             */
+            uint16_t op = hci_event_command_complete_get_command_opcode(packet);
+            /* Only the Enable failure: BTstack already set le_scanning_active, so stopping sends a real disable */
+            if (op == 0x200Cu &&
+                hci_event_command_complete_get_return_parameters(packet)[0] == ERROR_CODE_COMMAND_DISALLOWED &&
+                g_bleBgScanActive) {
+                BtLog_Printf("AUTO-RECONNECT BLE: Escaneo rechazado (op=0x%04X) -> reiniciando escaneo limpio.", (unsigned)op);
+                stop_ble_bg_scan();
+                g_bleBgScanNextTick = GetTickCount() + 1000u;
+            }
+            break;
+        }
+
         case BTSTACK_EVENT_STATE: {
             uint8_t state = btstack_event_state_get_state(packet);
             if (state == HCI_STATE_WORKING) {
