@@ -209,7 +209,12 @@
     X(S_UPD_DONE_BODY,    "Reinicia la consola para usar la versión nueva.", "Restart the console to use the new version.", "Reinicie o console para usar a nova versão.") \
     X(S_UPD_FAIL_TITLE,   "No se pudo actualizar", "The update failed", "Não foi possível atualizar") \
     X(S_UPD_FAIL_BODY,    "Revisa la conexión a internet e inténtalo de\nnuevo la próxima vez que abras Blue360.", "Check the internet connection and try again\nthe next time you open Blue360.", "Verifique a conexão com a internet e tente\nnovamente na próxima vez que abrir o Blue360.") \
-    X(S_UPD_OK,           "Aceptar", "OK", "OK") \
+    X(S_OPT_UPD,          "Buscar actualizaciones", "Check for updates", "Procurar atualizações") \
+    X(S_OPT_UPD_DESC,     "Pulsa A para buscar una versión nueva de\nBlue360 en GitHub, descargarla e instalarla.\nLa consola necesita conexión a internet.", "Press A to look for a new Blue360 version\non GitHub, download it and install it.\nThe console needs an internet connection.", "Pressione A para procurar uma nova versão\ndo Blue360 no GitHub, baixar e instalar.\nO console precisa de conexão com a internet.") \
+    X(S_UPD_CHECKING,     "Buscando actualizaciones...", "Checking for updates...", "Procurando atualizações...") \
+    X(S_UPD_LATEST,       "Ya tienes la última versión.", "You have the latest version.", "Você já tem a versão mais recente.") \
+    X(S_UPD_NOCONN,       "No se pudo conectar con GitHub:", "Could not reach GitHub:", "Não foi possível conectar ao GitHub:") \
+    X(S_UPD_OK,          "Aceptar", "OK", "OK") \
     X(S_T_LOG_FAIL,       "No se encontró una memoria USB", "No USB drive found", "Nenhum pendrive encontrado") \
     X(S_OPT_SFX_DESC,     "Activa o silencia los sonidos clásicos de Xbox 360\nal moverte por este menú.\n\nNo afecta el volumen de tus audífonos.", "Turn the classic Xbox 360 sounds on or off\nwhile you move through this menu.\n\nIt does not change your headset volume.", "Ative ou desative os sons clássicos do Xbox 360\nao navegar por este menu.\n\nNão altera o volume do seu fone.") \
     X(S_OPT_LANG_DESC,    "Elige el idioma de este menú y de los avisos\nde la consola. En Automático se usa el\nidioma configurado en tu Xbox 360.", "Choose the language for this menu and the\nconsole notifications. Automatic uses the\nlanguage set on your Xbox 360.", "Escolha o idioma deste menu e dos avisos\ndo console. No Automático, é usado o\nidioma configurado no seu Xbox 360.") \

@@ -2,6 +2,7 @@
 #include "ui_atlas.h"
 #include "ui_color_atlas.h"
 #include <d3dx9.h>
+#include <xgraphics.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -408,13 +409,18 @@ static VOID save_screenshot(VOID) {
     BYTE* row;
     FILE* fp;
 
-    if (FAILED(IDirect3DDevice9_CreateTexture(g_dev, w, h, 1u, 0u, D3DFMT_LIN_A8R8G8B8, D3DPOOL_DEFAULT, &tex, NULL)) || tex == NULL) return;
+    DWORD* lin;
+
+    /* Resolve always writes the GPU's tiled layout: untile into a plain buffer before writing the BMP */
+    if (FAILED(IDirect3DDevice9_CreateTexture(g_dev, w, h, 1u, 0u, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &tex, NULL)) || tex == NULL) return;
     IDirect3DDevice9_Resolve(g_dev, D3DRESOLVE_RENDERTARGET0, NULL, (D3DBaseTexture*)tex, NULL, 0u, 0u, NULL, 0.0f, 0u, NULL);
     IDirect3DDevice9_BlockUntilIdle(g_dev);
 
+    lin = (DWORD*)malloc(w * h * 4u);
     row = (BYTE*)malloc(w * 3u);
     fp  = fopen(g_shotPath, "wb");
-    if (row != NULL && fp != NULL && SUCCEEDED(IDirect3DTexture9_LockRect(tex, 0u, &lr, NULL, D3DLOCK_READONLY))) {
+    if (lin != NULL && row != NULL && fp != NULL && SUCCEEDED(IDirect3DTexture9_LockRect(tex, 0u, &lr, NULL, D3DLOCK_READONLY))) {
+        XGUntileSurface(lin, w * 4u, NULL, lr.pBits, w, h, NULL, 4u);
         memset(hdr, 0, sizeof(hdr));
         hdr[0] = 'B'; hdr[1] = 'M';
         put_le(&hdr[2], 54u + w * h * 3u, 4);
@@ -427,7 +433,7 @@ static VOID save_screenshot(VOID) {
         put_le(&hdr[34], w * h * 3u, 4);
         fwrite(hdr, 1, sizeof(hdr), fp);
         for (y = h; y-- > 0u;) {
-            const DWORD* src = (const DWORD*)((const BYTE*)lr.pBits + y * (UINT)lr.Pitch);
+            const DWORD* src = lin + y * w;
             for (x = 0; x < w; x++) {
                 DWORD c = src[x];
                 row[x * 3u + 0u] = (BYTE)(c);
@@ -439,6 +445,7 @@ static VOID save_screenshot(VOID) {
         IDirect3DTexture9_UnlockRect(tex, 0u);
     }
     if (fp != NULL) fclose(fp);
+    free(lin);
     free(row);
     IDirect3DTexture9_Release(tex);
 }

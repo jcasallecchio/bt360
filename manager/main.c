@@ -1427,6 +1427,7 @@ static VOID pref_audio_cycle(int dir) {
 /* Update dialog: shown over any screen when the background check found a newer signed release */
 static BOOL g_updDismissed = FALSE;
 static BOOL g_updAcked     = FALSE;
+static BOOL g_updManual    = FALSE; /* "Buscar actualizaciones" pressed: show the result in Options */
 
 static BOOL update_modal_active(VOID) {
     UPD_STATE s = Upd_GetState();
@@ -1522,10 +1523,12 @@ static VOID draw_screen_options(VOID) {
                       L(S_OPT_SHORTCUTS), "", (g_optSel == 4));
     draw_settings_row(px, PANEL_Y + 5.0f * ROW_H, LEFT_W, UI_ICON_SETTINGS,
                       L(S_OPT_ABOUT), "v" BLUE360_VERSION, (g_optSel == 5));
-    draw_settings_row(px, PANEL_Y + 6.0f * ROW_H, LEFT_W, UI_ICON_USB,
-                      L(S_OPT_LOG), "", (g_optSel == 6));
-    draw_settings_row(px, PANEL_Y + 7.0f * ROW_H, LEFT_W, UI_ICON_EXIT,
-                      L(S_OPT_QUIT), "", (g_optSel == 7));
+    draw_settings_row(px, PANEL_Y + 6.0f * ROW_H, LEFT_W, UI_ICON_SEARCH,
+                      L(S_OPT_UPD), "", (g_optSel == 6));
+    draw_settings_row(px, PANEL_Y + 7.0f * ROW_H, LEFT_W, UI_ICON_USB,
+                      L(S_OPT_LOG), "", (g_optSel == 7));
+    draw_settings_row(px, PANEL_Y + 8.0f * ROW_H, LEFT_W, UI_ICON_EXIT,
+                      L(S_OPT_QUIT), "", (g_optSel == 8));
 
     /* Dynamic right panel matching selected option */
     if (g_optSel == 0) {
@@ -1568,6 +1571,20 @@ static VOID draw_screen_options(VOID) {
                      (g_ipc.loaded && g_status.dongleReady) ? L(S_CONNECTED) : L(S_NOT_DETECTED),
                      (unsigned long)g_status.pairedCount);
     } else if (g_optSel == 6) {
+        UPD_STATE us = Upd_GetState();
+        Ui_DrawText(UI_FONT_TITLE, rx, PANEL_Y + 34.0f, T->rightText, L(S_OPT_UPD));
+        Ui_FillRect(rx, PANEL_Y + 72.0f, rw, 1.0f, 0x44FFFFFFu);
+        Ui_DrawText(UI_FONT_BODY, rx, PANEL_Y + 90.0f, T->rightSub, L(S_OPT_UPD_DESC));
+        Ui_DrawText(UI_FONT_CAPTION, rx, PANEL_Y + 186.0f, T->rightSub, L(S_ABOUT_LINE));
+        if (us == UPD_CHECKING) {
+            Ui_DrawText(UI_FONT_BODY, rx, PANEL_Y + 230.0f, XCOL_LIME, L(S_UPD_CHECKING));
+        } else if (g_updManual && us == UPD_UP_TO_DATE) {
+            Ui_DrawText(UI_FONT_BODY, rx, PANEL_Y + 230.0f, XCOL_LIME, L(S_UPD_LATEST));
+        } else if (g_updManual && us == UPD_CHECK_FAILED) {
+            Ui_DrawText(UI_FONT_BODY, rx, PANEL_Y + 230.0f, XCOL_RED, L(S_UPD_NOCONN));
+            Ui_DrawText(UI_FONT_CAPTION, rx, PANEL_Y + 258.0f, T->rightSub, Upd_Error());
+        }
+    } else if (g_optSel == 7) {
         Ui_DrawText(UI_FONT_TITLE, rx, PANEL_Y + 34.0f, T->rightText, L(S_OPT_LOG));
         Ui_FillRect(rx, PANEL_Y + 72.0f, rw, 1.0f, 0x44FFFFFFu);
         Ui_DrawText(UI_FONT_BODY, rx, PANEL_Y + 90.0f, T->rightSub, L(S_OPT_LOG_DESC));
@@ -1788,8 +1805,8 @@ static BOOL handle_input(const XINPUT_GAMEPAD* gp, const XINPUT_GAMEPAD* prev) {
 
     /* --- SCREEN_OPTIONS --- */
     if (g_screen == SCREEN_OPTIONS) {
-        if (nav & XINPUT_GAMEPAD_DPAD_UP)   { g_optSel = (g_optSel + 7) % 8; play_sfx(SFX_FOCUS); }
-        if (nav & XINPUT_GAMEPAD_DPAD_DOWN) { g_optSel = (g_optSel + 1) % 8; play_sfx(SFX_FOCUS); }
+        if (nav & XINPUT_GAMEPAD_DPAD_UP)   { g_optSel = (g_optSel + 8) % 9; play_sfx(SFX_FOCUS); }
+        if (nav & XINPUT_GAMEPAD_DPAD_DOWN) { g_optSel = (g_optSel + 1) % 9; play_sfx(SFX_FOCUS); }
 
         if (g_optSel == 0 && ((pressed & XINPUT_GAMEPAD_A) || (nav & (XINPUT_GAMEPAD_DPAD_LEFT | XINPUT_GAMEPAD_DPAD_RIGHT)))) {
             g_sfxEnabled = g_sfxEnabled ? FALSE : TRUE;
@@ -1811,10 +1828,15 @@ static BOOL handle_input(const XINPUT_GAMEPAD* gp, const XINPUT_GAMEPAD* prev) {
             settings_save();
             play_sfx(SFX_CONFIRM);
         } else if (g_optSel == 6 && (pressed & XINPUT_GAMEPAD_A)) {
+            g_updManual    = TRUE;
+            g_updDismissed = FALSE; /* a manual check always shows the update dialog */
+            Upd_StartCheck();
+            play_sfx(SFX_CONFIRM);
+        } else if (g_optSel == 7 && (pressed & XINPUT_GAMEPAD_A)) {
             BOOL ok = copy_log_to_usb();
             play_sfx(ok ? SFX_CONFIRM : SFX_ERROR);
             set_toast(ok ? L(S_T_LOG_OK) : L(S_T_LOG_FAIL));
-        } else if (g_optSel == 7 && (pressed & XINPUT_GAMEPAD_A)) {
+        } else if (g_optSel == 8 && (pressed & XINPUT_GAMEPAD_A)) {
             return FALSE;
         }
         return TRUE;

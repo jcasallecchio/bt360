@@ -8,6 +8,7 @@
  */
 #include "updater.h"
 #include "update_pubkey.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +34,9 @@ static char          g_newVer[16];
 static char          g_notes[512];
 static char          g_err[96];
 static UPD_FILE      g_plugin, g_manager;
+
+static void upd_log(const char* fmt, ...);
+static void set_err(const char* what, int code);
 
 /* ------------------------------------------------------------------ */
 /* Certificate "validator" that accepts the server key without a chain */
@@ -95,12 +99,57 @@ static NOVAL_X509              g_noval;
 static unsigned char           g_iobuf[BR_SSL_BUFSIZE_BIDI];
 static char                    g_hdr[16384];
 
+/*
+ * A title socket may only reach Microsoft servers on a retail kernel (connect -> WSAEHOSTUNREACH 10065,
+ * even with XNET_STARTUP_BYPASS_SECURITY). The system-app network stack in xam.xex (NetDll_* with
+ * caller XNCALLER_SYSAPP) has no such restriction; homebrew uses it for plain internet access.
+ * Ordinals are the xam.xex exports NetDll_WSAStartup=1, socket=3, closesocket=4, setsockopt=7,
+ * connect=12, recv=18, send=22, WSAGetLastError=27.
+ */
+#define XNCALLER_SYSAPP 2u
+typedef int    (*PFN_NET_STARTUP)(DWORD caller, WORD ver, WSADATA* data);
+typedef SOCKET (*PFN_NET_SOCKET)(DWORD caller, int af, int type, int proto);
+typedef int    (*PFN_NET_CLOSE)(DWORD caller, SOCKET s);
+typedef int    (*PFN_NET_SETOPT)(DWORD caller, SOCKET s, int level, int opt, const char* val, int len);
+typedef int    (*PFN_NET_CONNECT)(DWORD caller, SOCKET s, const struct sockaddr* sa, int len);
+typedef int    (*PFN_NET_RECV)(DWORD caller, SOCKET s, char* buf, int len, int flags);
+typedef int    (*PFN_NET_SEND)(DWORD caller, SOCKET s, const char* buf, int len, int flags);
+typedef int    (*PFN_NET_LASTERR)(VOID);
+extern long XexGetModuleHandle(const char* ModuleName, PHANDLE ModuleHandle);
+extern long XexGetProcedureAddress(HANDLE ModuleHandle, ULONG Ordinal, PVOID* Address);
+
+static PFN_NET_SOCKET  g_nSocket;
+static PFN_NET_CLOSE   g_nClose;
+static PFN_NET_SETOPT  g_nSetOpt;
+static PFN_NET_CONNECT g_nConnect;
+static PFN_NET_RECV    g_nRecv;
+static PFN_NET_SEND    g_nSend;
+static PFN_NET_LASTERR g_nLastErr;
+
+static BOOL netdll_resolve(VOID) {
+    HANDLE xam = NULL;
+    PFN_NET_STARTUP st = NULL;
+    WSADATA wsa;
+    if (XexGetModuleHandle("xam.xex", &xam) < 0 || xam == NULL) return FALSE;
+    XexGetProcedureAddress(xam, 1u,  (PVOID*)(void*)&st);
+    XexGetProcedureAddress(xam, 3u,  (PVOID*)(void*)&g_nSocket);
+    XexGetProcedureAddress(xam, 4u,  (PVOID*)(void*)&g_nClose);
+    XexGetProcedureAddress(xam, 7u,  (PVOID*)(void*)&g_nSetOpt);
+    XexGetProcedureAddress(xam, 12u, (PVOID*)(void*)&g_nConnect);
+    XexGetProcedureAddress(xam, 18u, (PVOID*)(void*)&g_nRecv);
+    XexGetProcedureAddress(xam, 22u, (PVOID*)(void*)&g_nSend);
+    XexGetProcedureAddress(xam, 27u, (PVOID*)(void*)&g_nLastErr);
+    if (!st || !g_nSocket || !g_nClose || !g_nSetOpt || !g_nConnect || !g_nRecv || !g_nSend || !g_nLastErr) return FALSE;
+    upd_log("NetDll_WSAStartup(SYSAPP)=%d", st(XNCALLER_SYSAPP, MAKEWORD(2, 2), &wsa));
+    return TRUE;
+}
+
 static int sock_read(void* ctx, unsigned char* buf, size_t len) {
-    int r = recv(*(SOCKET*)ctx, (char*)buf, (int)len, 0);
+    int r = g_nRecv(XNCALLER_SYSAPP, *(SOCKET*)ctx, (char*)buf, (int)len, 0);
     return (r > 0) ? r : -1;
 }
 static int sock_write(void* ctx, const unsigned char* buf, size_t len) {
-    int r = send(*(SOCKET*)ctx, (const char*)buf, (int)len, 0);
+    int r = g_nSend(XNCALLER_SYSAPP, *(SOCKET*)ctx, (const char*)buf, (int)len, 0);
     return (r > 0) ? r : -1;
 }
 
@@ -112,8 +161,13 @@ static BOOL net_start(VOID) {
     memset(&xnsp, 0, sizeof(xnsp));
     xnsp.cfgSizeOfStruct = sizeof(xnsp);
     xnsp.cfgFlags        = XNET_STARTUP_BYPASS_SECURITY;
-    if (XNetStartup(&xnsp) != 0) return FALSE;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return FALSE;
+    {
+        int xr = XNetStartup(&xnsp);
+        int wr = WSAStartup(MAKEWORD(2, 2), &wsa);
+        upd_log("XNetStartup=%d WSAStartup=%d", xr, wr);
+        if (xr != 0 || wr != 0) { set_err("red", xr != 0 ? xr : wr); return FALSE; }
+    }
+    if (!netdll_resolve()) { set_err("NetDll", 0); return FALSE; }
     net_started = TRUE;
     return TRUE;
 }
@@ -122,20 +176,40 @@ static BOOL resolve(const char* host, IN_ADDR* out) {
     XNDNS* dns = NULL;
     WSAEVENT ev = WSACreateEvent();
     BOOL ok = FALSE;
-    if (XNetDnsLookup(host, ev, &dns) == 0 && dns != NULL) {
+    int lr = XNetDnsLookup(host, ev, &dns);
+    if (lr == 0 && dns != NULL) {
         WaitForSingleObject(ev, NET_TIMEOUT);
+        upd_log("DNS %s: iStatus=%d cina=%u", host, dns->iStatus, (unsigned)dns->cina);
         if (dns->iStatus == 0 && dns->cina > 0u) {
             *out = dns->aina[0];
+            upd_log("DNS %s -> %u.%u.%u.%u", host, out->S_un.S_un_b.s_b1, out->S_un.S_un_b.s_b2,
+                    out->S_un.S_un_b.s_b3, out->S_un.S_un_b.s_b4);
             ok = TRUE;
         }
         XNetDnsRelease(dns);
+    } else {
+        upd_log("DNS %s: XNetDnsLookup=%d", host, lr);
     }
     WSACloseEvent(ev);
     return ok;
 }
 
+/* Every step goes to Hdd1:\blue360_update.log so a failed check can be diagnosed over FTP */
+static void upd_log(const char* fmt, ...) {
+    FILE* fp = fopen("Hdd1:\\blue360_update.log", "ab");
+    va_list ap;
+    if (fp == NULL) return;
+    fprintf(fp, "[%08lu] ", (unsigned long)GetTickCount());
+    va_start(ap, fmt);
+    vfprintf(fp, fmt, ap);
+    va_end(ap);
+    fputs("\r\n", fp);
+    fclose(fp);
+}
+
 static void set_err(const char* what, int code) {
     _snprintf_s(g_err, sizeof(g_err), _TRUNCATE, "%s (%d)", what, code);
+    upd_log("ERROR %s", g_err);
 }
 
 static int hdr_value(const char* hdr, const char* name, char* out, size_t outSize) {
@@ -169,20 +243,21 @@ static int https_once(const char* host, const char* path, SINK* sink, char* loca
     char* body = g_hdr;
     char  cl[24];
 
+    upd_log("GET https://%s%.120s", host, path);
     if (!resolve(host, &sa.sin_addr)) { set_err("DNS", 0); return -1; }
-    s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s == INVALID_SOCKET) { set_err("socket", WSAGetLastError()); return -1; }
-    setsockopt(s, SOL_SOCKET, 0x5801, (const char*)&one, sizeof(one)); /* allow insecure (non-Live) sockets */
-    setsockopt(s, SOL_SOCKET, 0x5802, (const char*)&one, sizeof(one));
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&to, sizeof(to));
-    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&to, sizeof(to));
+    s = g_nSocket(XNCALLER_SYSAPP, AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) { set_err("socket", g_nLastErr()); return -1; }
+    g_nSetOpt(XNCALLER_SYSAPP, s, SOL_SOCKET, 0x5801, (const char*)&one, sizeof(one)); /* insecure (non-Live) socket */
+    g_nSetOpt(XNCALLER_SYSAPP, s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&to, sizeof(to));
+    g_nSetOpt(XNCALLER_SYSAPP, s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&to, sizeof(to));
     sa.sin_family = AF_INET;
     sa.sin_port   = htons(443);
-    if (connect(s, (struct sockaddr*)&sa, sizeof(sa)) != 0) {
-        set_err("connect", WSAGetLastError());
-        closesocket(s);
+    if (g_nConnect(XNCALLER_SYSAPP, s, (struct sockaddr*)&sa, sizeof(sa)) != 0) {
+        set_err("connect", g_nLastErr());
+        g_nClose(XNCALLER_SYSAPP, s);
         return -1;
     }
+    upd_log("TCP conectado, iniciando TLS");
 
     br_ssl_client_init_full(&g_cc, &g_xmin, NULL, 0);
     g_noval.vtable = &g_novalClass;
@@ -199,7 +274,7 @@ static int https_once(const char* host, const char* path, SINK* sink, char* loca
                 path, host);
     if (br_sslio_write_all(&ioc, req, strlen(req)) != 0 || br_sslio_flush(&ioc) != 0) {
         set_err("TLS", br_ssl_engine_last_error(&g_cc.eng));
-        closesocket(s);
+        g_nClose(XNCALLER_SYSAPP, s);
         return -1;
     }
 
@@ -207,7 +282,7 @@ static int https_once(const char* host, const char* path, SINK* sink, char* loca
     for (;;) {
         char* end;
         r = br_sslio_read(&ioc, g_hdr + hlen, sizeof(g_hdr) - 1u - (size_t)hlen);
-        if (r <= 0) { set_err("TLS read", br_ssl_engine_last_error(&g_cc.eng)); closesocket(s); return -1; }
+        if (r <= 0) { set_err("TLS read", br_ssl_engine_last_error(&g_cc.eng)); g_nClose(XNCALLER_SYSAPP, s); return -1; }
         hlen += r;
         g_hdr[hlen] = '\0';
         end = strstr(g_hdr, "\r\n\r\n");
@@ -216,25 +291,26 @@ static int https_once(const char* host, const char* path, SINK* sink, char* loca
             end[2] = '\0'; /* keep the last "\r\n" so hdr_value finds the last header */
             break;
         }
-        if (hlen >= (int)sizeof(g_hdr) - 1) { set_err("headers", hlen); closesocket(s); return -1; }
+        if (hlen >= (int)sizeof(g_hdr) - 1) { set_err("headers", hlen); g_nClose(XNCALLER_SYSAPP, s); return -1; }
     }
     if (strncmp(g_hdr, "HTTP/1.", 7) == 0) status = atoi(g_hdr + 9);
+    upd_log("HTTP %d", status);
 
     if (status >= 300 && status < 400) {
         if (!hdr_value(g_hdr, "Location", location, locSize)) status = -1;
         br_sslio_close(&ioc);
-        closesocket(s);
+        g_nClose(XNCALLER_SYSAPP, s);
         return status;
     }
     if (status != 200) {
         set_err("HTTP", status);
-        closesocket(s);
+        g_nClose(XNCALLER_SYSAPP, s);
         return status;
     }
 
     sink->len    = 0;
     sink->expect = hdr_value(g_hdr, "Content-Length", cl, sizeof(cl)) ? (DWORD)strtoul(cl, NULL, 10) : 0u;
-    if (sink->expect > sink->cap) { set_err("too big", (int)sink->expect); closesocket(s); return -1; }
+    if (sink->expect > sink->cap) { set_err("too big", (int)sink->expect); g_nClose(XNCALLER_SYSAPP, s); return -1; }
     {
         DWORD pre = (DWORD)(hlen - (int)(body - g_hdr));
         if (pre > sink->cap) pre = sink->cap;
@@ -250,7 +326,7 @@ static int https_once(const char* host, const char* path, SINK* sink, char* loca
             InterlockedExchange(&g_progress, (LONG)((sink->len * 100u) / sink->expect));
         }
     }
-    closesocket(s);
+    g_nClose(XNCALLER_SYSAPP, s);
     if (sink->expect != 0u && sink->len != sink->expect) { set_err("short body", (int)sink->len); return -1; }
     return 200;
 }
@@ -349,17 +425,21 @@ static DWORD WINAPI check_thread(LPVOID unused) {
     g_newVer[0] = '\0';
     g_notes[0]  = '\0';
 
+    g_err[0] = '\0';
+    upd_log("---- Buscando actualizaciones (instalada v" BLUE360_VERSION ")");
     if (!net_start() ||
         !https_get(GH_REPO_PATH "/latest/download/update.txt", &sm) ||
         !https_get(GH_REPO_PATH "/latest/download/update.sig", &ss)) {
-        InterlockedExchange(&g_state, UPD_UP_TO_DATE); /* offline or no release yet: stay silent */
+        InterlockedExchange(&g_state, UPD_CHECK_FAILED); /* offline or no release yet: silent at startup */
         return 0;
     }
+    upd_log("update.txt %lu bytes, update.sig %lu bytes", (unsigned long)sm.len, (unsigned long)ss.len);
     if (!verify_sig(man, sm.len, sig, ss.len)) {
         set_err("firma", 0);
-        InterlockedExchange(&g_state, UPD_UP_TO_DATE);
+        InterlockedExchange(&g_state, UPD_CHECK_FAILED);
         return 0;
     }
+    upd_log("Firma OK");
 
     man[sm.len] = '\0';
     for (line = (char*)man; line != NULL && *line != '\0'; line = next) {
@@ -377,6 +457,8 @@ static DWORD WINAPI check_thread(LPVOID unused) {
             for (p = g_notes; *p; p++) if (*p == '|') *p = '\n';
         }
     }
+    upd_log("Ultima version v%s (plugin=%d app=%d) -> %s", g_newVer, gotP, gotM,
+            ver_newer(g_newVer, BLUE360_VERSION) ? "hay actualizacion" : "al dia");
     InterlockedExchange(&g_state, (gotP && gotM && g_newVer[0] && ver_newer(g_newVer, BLUE360_VERSION))
                                   ? UPD_AVAILABLE : UPD_UP_TO_DATE);
     return 0;
@@ -477,6 +559,7 @@ static DWORD WINAPI install_thread(LPVOID unused) {
     }
     free(plug);
     free(mgr);
+    upd_log("Instalacion %s", ok ? "OK" : "fallida");
     InterlockedExchange(&g_state, ok ? UPD_DONE : UPD_FAILED);
     return 0;
 }
@@ -484,7 +567,7 @@ static DWORD WINAPI install_thread(LPVOID unused) {
 /* ------------------------------------------------------------------ */
 VOID Upd_StartCheck(VOID) {
     HANDLE t;
-    if (g_state != UPD_IDLE) return;
+    if (g_state != UPD_IDLE && g_state != UPD_UP_TO_DATE && g_state != UPD_CHECK_FAILED) return;
     InterlockedExchange(&g_state, UPD_CHECKING);
     t = CreateThread(NULL, 64u * 1024u, check_thread, NULL, 0, NULL);
     if (t == NULL) InterlockedExchange(&g_state, UPD_UP_TO_DATE);

@@ -13,10 +13,11 @@ typedef enum _UPD_STATE {
     UPD_AVAILABLE,    /* signed manifest verified, newer version */
     UPD_DOWNLOADING,
     UPD_DONE,         /* files replaced: console restart needed */
-    UPD_FAILED
+    UPD_FAILED,       /* install failed */
+    UPD_CHECK_FAILED  /* could not reach GitHub or bad manifest: see Upd_Error() and Hdd1:\blue360_update.log */
 } UPD_STATE;
 
-VOID        Upd_StartCheck(VOID);      /* background: fetch + verify the signed manifest of the latest release */
+VOID        Upd_StartCheck(VOID);      /* background: fetch + verify the signed manifest; restartable once finished */
 VOID        Upd_StartInstall(VOID);    /* background: download, verify SHA-256, replace bt360.xex and default.xex */
 UPD_STATE   Upd_GetState(VOID);
 int         Upd_GetProgress(VOID);     /* 0..100 while downloading */
