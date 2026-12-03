@@ -31,6 +31,7 @@ LEEME = """Blue360 {v} - Bluetooth para Xbox 360
 1. Copia bt360.xex a Hdd1:\\bt360.xex y agregalo en launch.ini de DashLaunch:
      [Plugins]
      plugin1 = Hdd:\\bt360.xex
+   No cargues UsbdSecPatch ni hiddriver360: ya vienen incluidos en Blue360.
 2. Copia la carpeta Apps\\Blue360 a Hdd1:\\Apps\\Blue360 y abre default.xex desde Aurora.
 3. Reinicia la consola, conecta tu adaptador Bluetooth USB y busca tus dispositivos.
 
