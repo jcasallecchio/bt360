@@ -65,6 +65,9 @@ typedef struct _BT_ACTIVE_PAD {
     BOOL             descriptorReady;
     BOOL             ds3LedSent;
     BOOL             firstReportLogged;
+    BOOL             rumblePending;   /* last rumble not accepted by the stack yet: resend next tick */
+    uint8_t          rumbleL, rumbleR;
+    uint8_t          rumbleBuf[8];    /* BLE write is async and keeps a pointer: per-pad buffer */
     char             name[BT360_IPC_NAME_LEN];
 } BT_ACTIVE_PAD;
 
@@ -2116,7 +2119,16 @@ static VOID pump_rumble_feedback(VOID) {
             }
         }
         if (BtXInput_ConsumeRumble(g_activePads[i].xinputSlot, &left, &right)) {
+            g_activePads[i].rumbleL = left;
+            g_activePads[i].rumbleR = right;
+            g_activePads[i].rumblePending = TRUE;
+        }
+        /* A dropped write (stack busy) used to lose the stop: the motor kept spinning */
+        if (g_activePads[i].rumblePending) {
             uint16_t len = 0;
+            uint8_t  st  = ERROR_CODE_SUCCESS;
+            left  = g_activePads[i].rumbleL;
+            right = g_activePads[i].rumbleR;
             if (!g_activePads[i].isBle && g_activePads[i].hidCid != 0) {
                 uint8_t pIdx = (g_activePads[i].userIndex < 4u) ? g_activePads[i].userIndex : 0u;
                 if (g_activePads[i].padType == BT_PAD_DS4) {
@@ -2131,16 +2143,21 @@ static VOID pump_rumble_feedback(VOID) {
                                                      g_activePads[i].switchCounter++, left, right);
                 }
                 if (len > 1u) {
-                    hid_host_send_report(g_activePads[i].hidCid, g_outReportBuf[0],
-                                         &g_outReportBuf[1], (uint8_t)(len - 1u));
+                    st = hid_host_send_report(g_activePads[i].hidCid, g_outReportBuf[0],
+                                              &g_outReportBuf[1], (uint8_t)(len - 1u));
                 }
             } else if (g_activePads[i].isBle && g_activePads[i].hidCid != 0 &&
                        g_activePads[i].padType == BT_PAD_XBOX_BLE) {
-                len = BtHid_BuildXboxBleRumble(g_outReportBuf, sizeof(g_outReportBuf), left, right);
+                len = BtHid_BuildXboxBleRumble(g_activePads[i].rumbleBuf,
+                                               sizeof(g_activePads[i].rumbleBuf), left, right);
                 if (len > 0) {
-                    hids_host_send_write_report(g_activePads[i].hidCid, 0x03u,
-                                                HID_REPORT_TYPE_OUTPUT, g_outReportBuf, (uint8_t)len);
+                    st = hids_host_send_write_report(g_activePads[i].hidCid, 0x03u, HID_REPORT_TYPE_OUTPUT,
+                                                     g_activePads[i].rumbleBuf, (uint8_t)len);
                 }
+            }
+            /* Only busy is worth retrying; anything else (no report, not connected) would retry forever */
+            if (st != ERROR_CODE_COMMAND_DISALLOWED) {
+                g_activePads[i].rumblePending = FALSE;
             }
         }
     }
