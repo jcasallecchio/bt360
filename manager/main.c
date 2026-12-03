@@ -168,6 +168,19 @@ static VOID lang_apply(VOID) {
 static BOOL g_audioAutoReconnect = TRUE;
 static BYTE g_prefAudio[6];          /* all zero = automatic (last used) */
 
+/* A title only sees its own game drive: map Hdd1: to the HDD partition so settings and screenshots can be saved. */
+typedef struct _MGR_ANSI_STRING { USHORT Length; USHORT MaximumLength; PCHAR Buffer; } MGR_ANSI_STRING;
+LONG __stdcall ObCreateSymbolicLink(MGR_ANSI_STRING* link, MGR_ANSI_STRING* device);
+
+static VOID mount_hdd1(VOID) {
+    static char linkName[] = "\\??\\Hdd1:";
+    static char devName[]  = "\\Device\\Harddisk0\\Partition1";
+    MGR_ANSI_STRING l, d;
+    l.Buffer = linkName; l.Length = (USHORT)(sizeof(linkName) - 1u); l.MaximumLength = (USHORT)sizeof(linkName);
+    d.Buffer = devName;  d.Length = (USHORT)(sizeof(devName) - 1u);  d.MaximumLength = (USHORT)sizeof(devName);
+    ObCreateSymbolicLink(&l, &d); /* already-mounted is fine */
+}
+
 static VOID settings_load(VOID) {
     FILE* fp = fopen("Hdd1:\\bt360_theme.cfg", "rb");
     if (fp != NULL) {
@@ -1946,6 +1959,7 @@ void __cdecl main(void) {
     }
 
     UiSfx_Init();
+    mount_hdd1();
     settings_load();
     lang_apply();
     settings_save(); /* publish the resolved language (byte 2) for bt360.xex */
@@ -1990,6 +2004,27 @@ void __cdecl main(void) {
             lastPollTick = now;
             poll_ipc_data();
             if (g_ipc.loaded) conn_update();
+        }
+
+        /* Screenshot: click both sticks (L3 + R3), saved as Hdd1:\blue360_NN.bmp; sound only so the shot stays clean */
+        {
+            const WORD shot = (WORD)(XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB);
+            if ((curGp.wButtons & shot) == shot && (prevGp.wButtons & shot) != shot) {
+                static int shotIdx = 1;
+                char path[40];
+                FILE* probe;
+                for (; shotIdx < 100; shotIdx++) {
+                    _snprintf_s(path, sizeof(path), _TRUNCATE, "Hdd1:\\blue360_%02d.bmp", shotIdx);
+                    probe = fopen(path, "rb");
+                    if (probe == NULL) break;
+                    fclose(probe);
+                }
+                if (shotIdx < 100) {
+                    Ui_RequestScreenshot(path);
+                    shotIdx++;
+                    play_sfx(SFX_CONFIRM);
+                }
+            }
         }
 
         running = handle_input(&curGp, &prevGp);

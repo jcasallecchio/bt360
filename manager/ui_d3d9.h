@@ -65,6 +65,7 @@ BOOL  Ui_IsWidescreen(VOID);
 
 VOID  Ui_BeginFrame(DWORD clearColor);
 VOID  Ui_EndFrame(VOID);
+VOID  Ui_RequestScreenshot(const char* path); /* saved as BMP at the end of the next frame */
 
 VOID  Ui_SetScissor(float x, float y, float w, float h);
 VOID  Ui_ClearScissor(VOID);

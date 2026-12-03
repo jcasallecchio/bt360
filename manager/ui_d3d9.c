@@ -388,8 +388,67 @@ VOID Ui_BeginFrame(DWORD clearColor) {
     g_quadCount = 0;
 }
 
+static char g_shotPath[64];
+
+VOID Ui_RequestScreenshot(const char* path) {
+    _snprintf_s(g_shotPath, sizeof(g_shotPath), _TRUNCATE, "%s", path ? path : "");
+}
+
+static VOID put_le(BYTE* p, DWORD v, int n) {
+    int i;
+    for (i = 0; i < n; i++) { p[i] = (BYTE)(v & 0xFFu); v >>= 8; }
+}
+
+/* Resolve the finished frame out of EDRAM into a linear texture and write it as a 24-bit BMP. */
+static VOID save_screenshot(VOID) {
+    IDirect3DTexture9* tex = NULL;
+    D3DLOCKED_RECT lr;
+    UINT w = (UINT)g_bbW, h = (UINT)g_bbH, x, y;
+    BYTE hdr[54];
+    BYTE* row;
+    FILE* fp;
+
+    if (FAILED(IDirect3DDevice9_CreateTexture(g_dev, w, h, 1u, 0u, D3DFMT_LIN_A8R8G8B8, D3DPOOL_DEFAULT, &tex, NULL)) || tex == NULL) return;
+    IDirect3DDevice9_Resolve(g_dev, D3DRESOLVE_RENDERTARGET0, NULL, (D3DBaseTexture*)tex, NULL, 0u, 0u, NULL, 0.0f, 0u, NULL);
+    IDirect3DDevice9_BlockUntilIdle(g_dev);
+
+    row = (BYTE*)malloc(w * 3u);
+    fp  = fopen(g_shotPath, "wb");
+    if (row != NULL && fp != NULL && SUCCEEDED(IDirect3DTexture9_LockRect(tex, 0u, &lr, NULL, D3DLOCK_READONLY))) {
+        memset(hdr, 0, sizeof(hdr));
+        hdr[0] = 'B'; hdr[1] = 'M';
+        put_le(&hdr[2], 54u + w * h * 3u, 4);
+        put_le(&hdr[10], 54u, 4);
+        put_le(&hdr[14], 40u, 4);
+        put_le(&hdr[18], w, 4);
+        put_le(&hdr[22], h, 4);  /* positive height = bottom-up rows */
+        put_le(&hdr[26], 1u, 2);
+        put_le(&hdr[28], 24u, 2);
+        put_le(&hdr[34], w * h * 3u, 4);
+        fwrite(hdr, 1, sizeof(hdr), fp);
+        for (y = h; y-- > 0u;) {
+            const DWORD* src = (const DWORD*)((const BYTE*)lr.pBits + y * (UINT)lr.Pitch);
+            for (x = 0; x < w; x++) {
+                DWORD c = src[x];
+                row[x * 3u + 0u] = (BYTE)(c);
+                row[x * 3u + 1u] = (BYTE)(c >> 8);
+                row[x * 3u + 2u] = (BYTE)(c >> 16);
+            }
+            fwrite(row, 1, w * 3u, fp);  /* 1280*3 and 640*3 are already 4-byte aligned */
+        }
+        IDirect3DTexture9_UnlockRect(tex, 0u);
+    }
+    if (fp != NULL) fclose(fp);
+    free(row);
+    IDirect3DTexture9_Release(tex);
+}
+
 VOID Ui_EndFrame(VOID) {
     flush_batch();
+    if (g_shotPath[0] != '\0') {
+        save_screenshot();
+        g_shotPath[0] = '\0';
+    }
     IDirect3DDevice9_SetRenderState(g_dev, D3DRS_SCISSORTESTENABLE, FALSE);
     IDirect3DDevice9_EndScene(g_dev);
     IDirect3DDevice9_Present(g_dev, NULL, NULL, NULL, NULL);

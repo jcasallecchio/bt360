@@ -30,3 +30,5 @@ tools/__pycache__/
 
 # Local reference material (not redistributable)
 tools/assets_360/
+
+HANDOFF_GEMINI.md
