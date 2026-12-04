@@ -28,12 +28,18 @@ OUT = ROOT / "build" / "release"
 
 LEEME = """Blue360 {v} - Bluetooth para Xbox 360
 
-1. Copia bt360.xex a Hdd1:\\bt360.xex y agregalo en launch.ini de DashLaunch:
+INSTALACION FACIL (necesitas DashLaunch):
+1. Copia la carpeta Apps\\Blue360 a Hdd1:\\Apps\\Blue360.
+2. Abre Blue360 desde Aurora o XeXMenu y pulsa A en "Instalar".
+   La app copia el plugin y lo agrega a launch.ini por ti
+   (tu launch.ini anterior queda como launch.ini.bak).
+3. Reinicia la consola, conecta tu adaptador Bluetooth USB y busca tus dispositivos.
+
+INSTALACION MANUAL (si prefieres hacerlo tu):
+   Copia bt360.xex a Hdd1:\\bt360.xex y agregalo en launch.ini:
      [Plugins]
      plugin1 = Hdd:\\bt360.xex
    No cargues UsbdSecPatch ni hiddriver360: ya vienen incluidos en Blue360.
-2. Copia la carpeta Apps\\Blue360 a Hdd1:\\Apps\\Blue360 y abre default.xex desde Aurora.
-3. Reinicia la consola, conecta tu adaptador Bluetooth USB y busca tus dispositivos.
 
 Guia completa y reporte de errores: https://github.com/sebastian09781/bt360
 """
@@ -91,6 +97,7 @@ def release(notes):
     with zipfile.ZipFile(OUT / f"Blue360_v{v}.zip", "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("bt360.xex", plugin)
         z.writestr("Apps/Blue360/default.xex", manager)
+        z.writestr("Apps/Blue360/bt360.xex", plugin)  # the app installs it by itself (manager/installer.c)
         z.writestr("LEEME.txt", LEEME.format(v=v).replace("\n", "\r\n"))
     print(f"Listo en {OUT.relative_to(ROOT)} (v{v}). Publicalo con:")
     print(f'  gh release create v{v} build/release/update.txt build/release/update.sig '

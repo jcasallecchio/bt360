@@ -36,18 +36,25 @@
 
 ---
 
-## Instalación paso a paso
+## Instalación fácil (recomendada)
 
-1. **Descarga** el archivo `Blue360_vX.Y.zip` más reciente desde la sección de **[Releases](https://github.com/sebastian09781/bt360/releases/latest)** y descomprímelo en tu PC.
-2. **Copia `bt360.xex`** a la raíz del disco duro interno de tu consola: **`Hdd1:\bt360.xex`**.
-3. **Abre `Hdd1:\launch.ini`** (desde Aurora, DashLaunch o FTP) y agrega el plugin en una ranura libre dentro de `[Plugins]`:
+1. **Descarga** el archivo `Blue360_vX.Y.zip` más reciente desde **[Releases](https://github.com/sebastian09781/bt360/releases/latest)** y descomprímelo en tu PC.
+2. **Copia la carpeta `Apps\Blue360\`** a **`Hdd1:\Apps\Blue360\`** en tu consola (por USB o FTP).
+3. **Abre Blue360** desde **Aurora** o **XeXMenu**. Te dirá *"Blue360 todavía no está instalado"*: pulsa **A — Instalar**.
+   La app copia el plugin al disco duro, lo agrega a `launch.ini` y desactiva UsbdSecPatch / hiddriver360 si los tenías. Tu `launch.ini` anterior queda guardado como `launch.ini.bak`.
+4. **Reinicia la consola**, conecta tu adaptador Bluetooth USB y listo.
+
+## Instalación manual (opcional)
+
+1. **Copia `bt360.xex`** a la raíz del disco duro interno de tu consola: **`Hdd1:\bt360.xex`**.
+2. **Abre `Hdd1:\launch.ini`** (desde Aurora, DashLaunch o FTP) y agrega el plugin en una ranura libre dentro de `[Plugins]`:
    ```ini
    [Plugins]
    plugin1 = Hdd:\bt360.xex
    ```
    > **Importante:** no cargues **UsbdSecPatch** ni **hiddriver360** junto con Blue360. Ya vienen incluidos dentro del plugin, y tenerlos dos veces puede congelar la consola al conectar controles USB. Quítalos de `launch.ini`.
-4. **Copia la carpeta `Apps\Blue360\`** (que contiene `default.xex`) dentro de **`Hdd1:\Apps\Blue360\`**.
-5. **Reinicia la consola**, conecta tu adaptador Bluetooth USB y abre **Blue360** desde **Aurora** o **XeXMenu**.
+3. **Copia la carpeta `Apps\Blue360\`** (que contiene `default.xex`) dentro de **`Hdd1:\Apps\Blue360\`**.
+4. **Reinicia la consola**, conecta tu adaptador Bluetooth USB y abre **Blue360** desde **Aurora** o **XeXMenu**.
 
 ---
 

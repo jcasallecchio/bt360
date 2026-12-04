@@ -215,6 +215,16 @@
     X(S_UPD_LATEST,       "Ya tienes la última versión.", "You have the latest version.", "Você já tem a versão mais recente.") \
     X(S_UPD_NOCONN,       "No se pudo conectar con GitHub:", "Could not reach GitHub:", "Não foi possível conectar ao GitHub:") \
     X(S_UPD_OK,          "Aceptar", "OK", "OK") \
+    X(S_INST_TITLE,      "Blue360 todavía no está instalado", "Blue360 is not installed yet", "O Blue360 ainda não está instalado") \
+    X(S_INST_BODY,       "Puedo copiar el plugin al disco duro y agregarlo\na launch.ini por ti. Tu launch.ini actual se\nguarda como launch.ini.bak.", "I can copy the plugin to the hard drive and add\nit to launch.ini for you. Your current launch.ini\nis saved as launch.ini.bak.", "Posso copiar o plugin para o disco rígido e\nadicioná-lo ao launch.ini. Seu launch.ini atual\nfica salvo como launch.ini.bak.") \
+    X(S_INST_DO,         "Instalar", "Install", "Instalar") \
+    X(S_INST_DONE_TITLE, "Plugin instalado", "Plugin installed", "Plugin instalado") \
+    X(S_INST_DONE_BODY,  "Reinicia la consola para activar Blue360.", "Restart the console to turn Blue360 on.", "Reinicie o console para ativar o Blue360.") \
+    X(S_INST_DISABLED_FMT, "Se desactivaron %d plugins que ya vienen dentro\nde Blue360 (UsbdSecPatch / hiddriver360).", "%d plugins already built into Blue360 were\nturned off (UsbdSecPatch / hiddriver360).", "%d plugins que já vêm no Blue360 foram\ndesativados (UsbdSecPatch / hiddriver360).") \
+    X(S_INST_FAIL_TITLE, "No se pudo instalar", "Could not install", "Não foi possível instalar") \
+    X(S_INST_NO_DL,      "No encontré Hdd1:\\launch.ini.\nBlue360 necesita DashLaunch instalado.", "Hdd1:\\launch.ini was not found.\nBlue360 needs DashLaunch installed.", "Hdd1:\\launch.ini não foi encontrado.\nO Blue360 precisa do DashLaunch instalado.") \
+    X(S_INST_NO_SLOT,    "launch.ini no tiene ranuras libres (plugin1-5).\nLibera una y vuelve a abrir Blue360.", "launch.ini has no free plugin slot (plugin1-5).\nFree one and open Blue360 again.", "launch.ini não tem espaço livre (plugin1-5).\nLibere um e abra o Blue360 novamente.") \
+    X(S_INST_WRITE,      "No se pudo escribir en el disco duro.\nCopia bt360.xex a mano (ver la guía en GitHub).", "Could not write to the hard drive.\nCopy bt360.xex by hand (see the GitHub guide).", "Não foi possível gravar no disco rígido.\nCopie o bt360.xex manualmente (veja o guia no GitHub).") \
     X(S_T_LOG_FAIL,       "No se encontró una memoria USB", "No USB drive found", "Nenhum pendrive encontrado") \
     X(S_OPT_SFX_DESC,     "Activa o silencia los sonidos clásicos de Xbox 360\nal moverte por este menú.\n\nNo afecta el volumen de tus audífonos.", "Turn the classic Xbox 360 sounds on or off\nwhile you move through this menu.\n\nIt does not change your headset volume.", "Ative ou desative os sons clássicos do Xbox 360\nao navegar por este menu.\n\nNão altera o volume do seu fone.") \
     X(S_OPT_LANG_DESC,    "Elige el idioma de este menú y de los avisos\nde la consola. En Automático se usa el\nidioma configurado en tu Xbox 360.", "Choose the language for this menu and the\nconsole notifications. Automatic uses the\nlanguage set on your Xbox 360.", "Escolha o idioma deste menu e dos avisos\ndo console. No Automático, é usado o\nidioma configurado no seu Xbox 360.") \

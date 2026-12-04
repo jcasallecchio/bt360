@@ -7,6 +7,7 @@
 #include "ui_sfx.h"
 #include "lang.h"
 #include "updater.h"
+#include "installer.h"
 #include "../src/bt360_ipc.h"
 
 /* Kernel dynamic resolver exports (xboxkrnl.lib) */
@@ -1484,6 +1485,77 @@ static VOID draw_update_modal(VOID) {
     }
 }
 
+/* Self-install dialog: shown at start when the plugin is not loaded but ships next to the app */
+typedef enum { INSTUI_NONE = 0, INSTUI_OFFER, INSTUI_RESULT } INSTUI;
+static INSTUI      g_instUi       = INSTUI_NONE;
+static INST_RESULT g_instResult   = INST_OK;
+static int         g_instDisabled = 0;
+
+static VOID install_check_at_start(VOID) {
+    if (g_ipc.loaded || !Inst_PluginBundled()) return;
+    if (Inst_LaunchIniExists()) {
+        g_instUi = INSTUI_OFFER;
+    } else {
+        g_instResult = INST_NO_LAUNCHINI;
+        g_instUi     = INSTUI_RESULT;
+    }
+}
+
+static VOID install_modal_input(const XINPUT_GAMEPAD* cur, const XINPUT_GAMEPAD* prev) {
+    WORD pressed = (WORD)(cur->wButtons & (~prev->wButtons));
+    if (g_instUi == INSTUI_OFFER) {
+        if (pressed & XINPUT_GAMEPAD_A) {
+            g_instResult = Inst_Install(&g_instDisabled);
+            g_instUi     = INSTUI_RESULT;
+            play_sfx(g_instResult == INST_OK ? SFX_CONFIRM : SFX_BACK);
+        } else if (pressed & XINPUT_GAMEPAD_B) {
+            g_instUi = INSTUI_NONE;
+            play_sfx(SFX_BACK);
+        }
+    } else if (pressed & (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B)) {
+        g_instUi = INSTUI_NONE;
+        play_sfx(SFX_CONFIRM);
+    }
+}
+
+static VOID draw_install_modal(VOID) {
+    float mw = 620.0f, mh = 280.0f;
+    float mx = (UI_VIRTUAL_W - mw) * 0.5f;
+    float my = (UI_VIRTUAL_H - mh) * 0.5f;
+    BOOL  ok = (g_instUi == INSTUI_OFFER || g_instResult == INST_OK);
+
+    Ui_FillRect(0.0f, 0.0f, UI_VIRTUAL_W, UI_VIRTUAL_H, 0xB8080A0Du);
+    Ui_FillRect(mx, my, mw, mh, T->modalBg);
+    Ui_DrawBorder(mx, my, mw, mh, 2.0f, ok ? XCOL_GREEN : XCOL_RED);
+
+    if (g_instUi == INSTUI_OFFER) {
+        Ui_DrawText(UI_FONT_TITLE, mx + 28.0f, my + 24.0f, T->modalText, L(S_INST_TITLE));
+        Ui_DrawText(UI_FONT_BODY, mx + 28.0f, my + 66.0f, T->modalSub, L(S_INST_BODY));
+        Ui_DrawXboxBtn(mx + 28.0f, my + mh - 56.0f, 26.0f, "A", XCOL_LIME);
+        Ui_DrawText(UI_FONT_BODY, mx + 62.0f, my + mh - 56.0f, T->modalText, L(S_INST_DO));
+        Ui_DrawXboxBtn(mx + 240.0f, my + mh - 56.0f, 26.0f, "B", XCOL_RED);
+        Ui_DrawText(UI_FONT_BODY, mx + 274.0f, my + mh - 56.0f, T->modalText, L(S_UPD_LATER));
+        return;
+    }
+    if (g_instResult == INST_OK) {
+        Ui_DrawText(UI_FONT_TITLE, mx + 28.0f, my + 24.0f, T->modalText, L(S_INST_DONE_TITLE));
+        Ui_DrawText(UI_FONT_BODY, mx + 28.0f, my + 66.0f, T->modalSub, L(S_INST_DONE_BODY));
+        if (g_instDisabled > 0) {
+            char note[200];
+            _snprintf_s(note, sizeof(note), _TRUNCATE, L(S_INST_DISABLED_FMT), g_instDisabled);
+            Ui_DrawText(UI_FONT_CAPTION, mx + 28.0f, my + 120.0f, T->modalSub, note);
+        }
+    } else {
+        const char* why = (g_instResult == INST_NO_LAUNCHINI) ? L(S_INST_NO_DL)
+                        : (g_instResult == INST_NO_SLOT)      ? L(S_INST_NO_SLOT)
+                        :                                       L(S_INST_WRITE);
+        Ui_DrawText(UI_FONT_TITLE, mx + 28.0f, my + 24.0f, T->modalText, L(S_INST_FAIL_TITLE));
+        Ui_DrawText(UI_FONT_BODY, mx + 28.0f, my + 66.0f, T->modalSub, why);
+    }
+    Ui_DrawXboxBtn(mx + 28.0f, my + mh - 56.0f, 26.0f, "A", XCOL_LIME);
+    Ui_DrawText(UI_FONT_BODY, mx + 62.0f, my + mh - 56.0f, T->modalText, L(S_UPD_OK));
+}
+
 static VOID draw_screen_options(VOID) {
     float ox = g_slideAnim;
     float px = PANEL_X + ox;
@@ -2087,6 +2159,7 @@ void __cdecl main(void) {
     lang_apply();
     settings_save(); /* publish the resolved language (byte 2) for bt360.xex */
     resolve_ipc();
+    install_check_at_start();
     poll_ipc_data();
     reload_edit_profile();
     Upd_StartCheck();
@@ -2151,7 +2224,8 @@ void __cdecl main(void) {
             }
         }
 
-        if (update_modal_active()) update_modal_input(&curGp, &prevGp);
+        if (g_instUi != INSTUI_NONE) install_modal_input(&curGp, &prevGp);
+        else if (update_modal_active()) update_modal_input(&curGp, &prevGp);
         else running = handle_input(&curGp, &prevGp);
         prevGp = curGp;
         g_frameNum++;
@@ -2168,7 +2242,8 @@ void __cdecl main(void) {
         else if (g_screen == SCREEN_REMAP)   draw_screen_remap();
         else if (g_screen == SCREEN_TESTER)  draw_screen_tester();
         else                                 draw_screen_options();
-        if (update_modal_active()) draw_update_modal();
+        if (g_instUi != INSTUI_NONE) draw_install_modal();
+        else if (update_modal_active()) draw_update_modal();
         Ui_EndFrame();
     }
 
