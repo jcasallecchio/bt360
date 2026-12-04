@@ -106,3 +106,14 @@ DWORD GetTickCount(VOID) {
     /* Monotonic uptime, unaffected by changing the dashboard's clock. */
     return (DWORD)(KeQueryInterruptTime() / 10000u);
 }
+
+int strncmp(const char* left, const char* right, size_t count) {
+    while (count != 0u) {
+        unsigned char a = (unsigned char)*left++;
+        unsigned char b = (unsigned char)*right++;
+        if (a != b) return a < b ? -1 : 1;
+        if (a == 0u) return 0;
+        --count;
+    }
+    return 0;
+}

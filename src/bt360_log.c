@@ -97,7 +97,11 @@ VOID BtLog_Printf(const char* fmt, ...) {
 
     used = (g_ringHead - g_ringTail) % BT_LOG_RING_SIZE;
     freeSpace = (BT_LOG_RING_SIZE - 1u) - used;
-    if ((ULONG)totalLen <= freeSpace) {
+    /* No disk flush while streaming, so BTstack's chatty BT[INF] lines would fill the ring and
+     * starve our own lines (AUDIO STATS etc.): keep the second half for non-BT[INF] lines. */
+    if (used > BT_LOG_RING_SIZE / 2u && strncmp(g_fmtBody, "BT[INF]", 7) == 0) {
+        g_droppedBytes += (ULONG)totalLen;
+    } else if ((ULONG)totalLen <= freeSpace) {
         for (i = 0; i < (ULONG)totalLen; i++) {
             g_ring[g_ringHead] = g_fmtLine[i];
             g_ringHead = (g_ringHead + 1u) % BT_LOG_RING_SIZE;
@@ -116,6 +120,23 @@ VOID BtLog_SlowStage(const char* stage, DWORD started) {
 
 /* Static flush buffer (strictly used by the dedicated logger thread). */
 static char           g_flushChunk[BT_LOG_CHUNK_MAX];
+
+BOOL BtFile_Exists(const char* ntPath) {
+    ANSI_STRING       pathStr;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK   iosb;
+    HANDLE            h = NULL;
+    RtlInitAnsiString(&pathStr, ntPath);
+    oa.RootDirectory = NULL;
+    oa.ObjectName    = &pathStr;
+    oa.Attributes    = OBJ_CASE_INSENSITIVE;
+    memset(&iosb, 0, sizeof(iosb));
+    if (!NT_SUCCESS(NtCreateFile(&h, GENERIC_READ | SYNCHRONIZE, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
+                                 FILE_SHARE_READ, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE)) ||
+        h == NULL) return FALSE;
+    NtClose(h);
+    return TRUE;
+}
 
 /* MUST be called strictly at PASSIVE_LEVEL (worker thread). */
 /* Public callers only signal; the logger is the sole owner of file IO/scratch. */

@@ -196,13 +196,24 @@ static BYTE* read_file(const char* path, DWORD* outLen, DWORD maxLen) {
     return buf;
 }
 
+/* Flushed to the disk before returning: the user may reboot from the dialog right after. */
 static BOOL write_file(const char* path, const void* data, DWORD len) {
-    FILE* fp = fopen(path, "wb");
-    BOOL  ok;
-    if (fp == NULL) return FALSE;
-    ok = (fwrite(data, 1, len, fp) == len);
-    if (fclose(fp) != 0) ok = FALSE;
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD  done = 0;
+    BOOL   ok;
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    ok = WriteFile(h, data, len, &done, NULL) && done == len;
+    if (!FlushFileBuffers(h)) ok = FALSE;
+    if (!CloseHandle(h)) ok = FALSE;
     return ok;
+}
+
+/* xboxkrnl ord 40; 1 = HalRebootRoutine (full reset). Not 6: RebootQuiesce is noted to cause E79. */
+VOID __stdcall HalReturnToFirmware(DWORD routine);
+
+VOID Inst_Reboot(VOID) {
+    Sleep(1500); /* file data is flushed; give renames/directory updates (updater) time to reach the disk */
+    HalReturnToFirmware(1u);
 }
 
 BOOL Inst_PluginBundled(VOID) {

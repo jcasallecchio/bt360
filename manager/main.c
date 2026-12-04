@@ -198,20 +198,55 @@ static BOOL copy_log_to_usb(VOID) {
     size_t n;
     BOOL   ok = TRUE;
 
+    static const char* const files[3] = { "Hdd1:\\launch.ini", "Hdd1:\\bt360.log", "Hdd1:\\blue360_update.log" };
+    int k;
+
     mount_drive(linkName, devName);
     out = fopen("Usb0:\\blue360_registro.txt", "wb");
     if (out == NULL) return FALSE;
-    in = fopen("Hdd1:\\bt360.log", "rb");
-    if (in != NULL) {
+    /* Diagnosis header: most "no log" reports are a plugin that never loaded, so say why */
+    fprintf(out, "=== Blue360 v%s | plugin cargado: %s | Hdd1:\\bt360.xex: %s | app con plugin: %s\r\n",
+            BLUE360_VERSION, g_ipc.loaded ? "SI" : "NO",
+            (GetFileAttributesA("Hdd1:\\bt360.xex") != (DWORD)-1) ? "existe" : "NO existe",
+            Inst_PluginBundled() ? "si" : "no");
+    for (k = 0; k < 3; k++) {
+        fprintf(out, "\r\n=== %s\r\n", files[k]);
+        in = fopen(files[k], "rb");
+        if (in == NULL) {
+            fputs("(no existe)\r\n", out);
+            continue;
+        }
+        /* only the newest 512 KB: older sessions make the copy slow and the report huge */
+        if (fseek(in, 0, SEEK_END) == 0 && ftell(in) > 524288L) {
+            fputs("(... solo los ultimos 512 KB ...)\r\n", out);
+            fseek(in, -524288L, SEEK_END);
+        } else {
+            fseek(in, 0, SEEK_SET);
+        }
         while ((n = fread(buf, 1, sizeof(buf), in)) > 0u) {
             if (fwrite(buf, 1, n, out) != n) { ok = FALSE; break; }
         }
         fclose(in);
-    } else {
-        fputs("bt360.log no existe todavia (el plugin no ha escrito nada).\r\n", out);
     }
     if (fclose(out) != 0) ok = FALSE;
     return ok;
+}
+
+/* The copy runs on its own thread so the UI keeps drawing: 0 idle, 1 copying, 2 ok, 3 failed */
+static volatile LONG g_logCopy = 0;
+
+static DWORD WINAPI log_copy_thread(LPVOID unused) {
+    (void)unused;
+    InterlockedExchange(&g_logCopy, copy_log_to_usb() ? 2 : 3);
+    return 0;
+}
+
+static VOID log_copy_start(VOID) {
+    HANDLE h;
+    if (InterlockedCompareExchange(&g_logCopy, 1, 0) != 0) return; /* already copying */
+    h = CreateThread(NULL, 0, log_copy_thread, NULL, 0, NULL);
+    if (h == NULL) InterlockedExchange(&g_logCopy, 3);
+    else CloseHandle(h);
 }
 
 static VOID settings_load(VOID) {
@@ -1437,12 +1472,44 @@ static BOOL update_modal_active(VOID) {
     return (s == UPD_DONE || s == UPD_FAILED) && !g_updAcked;
 }
 
+/* Busy panel while the USB copy runs, so a slow stick never looks like a freeze */
+static VOID draw_log_copy_overlay(VOID) {
+    float mw = 460.0f, mh = 120.0f;
+    float mx = (UI_VIRTUAL_W - mw) * 0.5f;
+    float my = (UI_VIRTUAL_H - mh) * 0.5f;
+    float track = mw - 56.0f, seg = 110.0f;
+    DWORD t = GetTickCount();
+    float pos = (float)(t % 1400u) / 1400.0f * (track + seg) - seg; /* slides left to right, clipped below */
+    float x0 = (pos < 0.0f) ? 0.0f : pos;
+    float x1 = (pos + seg > track) ? track : pos + seg;
+    char  msg[96];
+
+    _snprintf_s(msg, sizeof(msg), _TRUNCATE, "%s%.*s", L(S_T_LOG_SAVING), (int)((t / 350u) % 4u), "...");
+    Ui_FillRect(0.0f, 0.0f, UI_VIRTUAL_W, UI_VIRTUAL_H, 0x80080A0Du);
+    Ui_FillRect(mx, my, mw, mh, T->modalBg);
+    Ui_DrawBorder(mx, my, mw, mh, 2.0f, XCOL_GREEN);
+    Ui_DrawText(UI_FONT_BODY, mx + 28.0f, my + 26.0f, T->modalText, msg);
+    Ui_FillRect(mx + 28.0f, my + 78.0f, track, 10.0f, 0x33FFFFFFu);
+    if (x1 > x0) Ui_FillRect(mx + 28.0f + x0, my + 78.0f, x1 - x0, 10.0f, XCOL_GREEN);
+}
+
+/* "A Restart now   B Not now", shared by the install and update dialogs */
+static VOID draw_restart_buttons(float mx, float by) {
+    Ui_DrawXboxBtn(mx + 28.0f, by, 26.0f, "A", XCOL_LIME);
+    Ui_DrawText(UI_FONT_BODY, mx + 62.0f, by, T->modalText, L(S_RESTART_NOW));
+    Ui_DrawXboxBtn(mx + 280.0f, by, 26.0f, "B", XCOL_RED);
+    Ui_DrawText(UI_FONT_BODY, mx + 314.0f, by, T->modalText, L(S_UPD_LATER));
+}
+
 static VOID update_modal_input(const XINPUT_GAMEPAD* cur, const XINPUT_GAMEPAD* prev) {
     WORD pressed = (WORD)(cur->wButtons & (~prev->wButtons));
     UPD_STATE s = Upd_GetState();
     if (s == UPD_AVAILABLE) {
         if (pressed & XINPUT_GAMEPAD_A) { Upd_StartInstall(); play_sfx(SFX_CONFIRM); }
         else if (pressed & XINPUT_GAMEPAD_B) { g_updDismissed = TRUE; play_sfx(SFX_BACK); }
+    } else if (s == UPD_DONE && (pressed & XINPUT_GAMEPAD_A)) {
+        play_sfx(SFX_CONFIRM);
+        Inst_Reboot();
     } else if ((s == UPD_DONE || s == UPD_FAILED) && (pressed & (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B))) {
         g_updAcked = TRUE;
         play_sfx(SFX_CONFIRM);
@@ -1479,7 +1546,11 @@ static VOID draw_update_modal(VOID) {
         BOOL ok = (s == UPD_DONE);
         Ui_DrawText(UI_FONT_TITLE, mx + 28.0f, my + 24.0f, T->modalText, L(ok ? S_UPD_DONE_TITLE : S_UPD_FAIL_TITLE));
         Ui_DrawText(UI_FONT_BODY, mx + 28.0f, my + 66.0f, T->modalSub, L(ok ? S_UPD_DONE_BODY : S_UPD_FAIL_BODY));
-        if (!ok) Ui_DrawText(UI_FONT_CAPTION, mx + 28.0f, my + 150.0f, T->modalSub, Upd_Error());
+        if (ok) {
+            draw_restart_buttons(mx, my + mh - 56.0f);
+            return;
+        }
+        Ui_DrawText(UI_FONT_CAPTION, mx + 28.0f, my + 150.0f, T->modalSub, Upd_Error());
         Ui_DrawXboxBtn(mx + 28.0f, my + mh - 56.0f, 26.0f, "A", XCOL_LIME);
         Ui_DrawText(UI_FONT_BODY, mx + 62.0f, my + mh - 56.0f, T->modalText, L(S_UPD_OK));
     }
@@ -1512,6 +1583,9 @@ static VOID install_modal_input(const XINPUT_GAMEPAD* cur, const XINPUT_GAMEPAD*
             g_instUi = INSTUI_NONE;
             play_sfx(SFX_BACK);
         }
+    } else if (g_instResult == INST_OK && (pressed & XINPUT_GAMEPAD_A)) {
+        play_sfx(SFX_CONFIRM);
+        Inst_Reboot();
     } else if (pressed & (XINPUT_GAMEPAD_A | XINPUT_GAMEPAD_B)) {
         g_instUi = INSTUI_NONE;
         play_sfx(SFX_CONFIRM);
@@ -1545,7 +1619,10 @@ static VOID draw_install_modal(VOID) {
             _snprintf_s(note, sizeof(note), _TRUNCATE, L(S_INST_DISABLED_FMT), g_instDisabled);
             Ui_DrawText(UI_FONT_CAPTION, mx + 28.0f, my + 120.0f, T->modalSub, note);
         }
-    } else {
+        draw_restart_buttons(mx, my + mh - 56.0f);
+        return;
+    }
+    {
         const char* why = (g_instResult == INST_NO_LAUNCHINI) ? L(S_INST_NO_DL)
                         : (g_instResult == INST_NO_SLOT)      ? L(S_INST_NO_SLOT)
                         :                                       L(S_INST_WRITE);
@@ -1905,9 +1982,8 @@ static BOOL handle_input(const XINPUT_GAMEPAD* gp, const XINPUT_GAMEPAD* prev) {
             Upd_StartCheck();
             play_sfx(SFX_CONFIRM);
         } else if (g_optSel == 7 && (pressed & XINPUT_GAMEPAD_A)) {
-            BOOL ok = copy_log_to_usb();
-            play_sfx(ok ? SFX_CONFIRM : SFX_ERROR);
-            set_toast(ok ? L(S_T_LOG_OK) : L(S_T_LOG_FAIL));
+            log_copy_start();
+            play_sfx(SFX_CONFIRM);
         } else if (g_optSel == 8 && (pressed & XINPUT_GAMEPAD_A)) {
             return FALSE;
         }
@@ -2224,11 +2300,19 @@ void __cdecl main(void) {
             }
         }
 
-        if (g_instUi != INSTUI_NONE) install_modal_input(&curGp, &prevGp);
+        if (g_logCopy == 1) { /* copying: ignore input so the app can't exit mid-write */ }
+        else if (g_instUi != INSTUI_NONE) install_modal_input(&curGp, &prevGp);
         else if (update_modal_active()) update_modal_input(&curGp, &prevGp);
         else running = handle_input(&curGp, &prevGp);
         prevGp = curGp;
         g_frameNum++;
+
+        if (g_logCopy >= 2) { /* background USB copy finished */
+            BOOL ok = (g_logCopy == 2);
+            InterlockedExchange(&g_logCopy, 0);
+            play_sfx(ok ? SFX_CONFIRM : SFX_ERROR);
+            set_toast(ok ? L(S_T_LOG_OK) : L(S_T_LOG_FAIL));
+        }
 
         g_slideAnim *= 0.72f;
         if (g_slideAnim > -0.4f && g_slideAnim < 0.4f) g_slideAnim = 0.0f;
@@ -2244,6 +2328,7 @@ void __cdecl main(void) {
         else                                 draw_screen_options();
         if (g_instUi != INSTUI_NONE) draw_install_modal();
         else if (update_modal_active()) draw_update_modal();
+        if (g_logCopy == 1) draw_log_copy_overlay();
         Ui_EndFrame();
     }
 
