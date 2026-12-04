@@ -22,9 +22,10 @@ $w.Credentials = $cred.GetNetworkCredential()
 try {
     $w.DownloadFile("ftp://$Ip/Hdd1/bt360.log", "$root\logs\bt360_$stamp.log")
 } catch {
+    # Aurora also answers 530 when its FTP is busy (e.g. after an interrupted upload), so never delete the
+    # saved credentials automatically: that once forced the user to type them again.
     if ($_.Exception.Message -match "530") {
-        Remove-Item $credFile -ErrorAction SilentlyContinue
-        Write-Host "Login rechazado (530): borre las credenciales guardadas. Vuelve a correr el script y escribelas de nuevo."
+        Write-Host "Login rechazado (530): reinicia Aurora/la consola y reintenta. Si la clave cambio, borra $credFile a mano."
     }
     throw
 }

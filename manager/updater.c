@@ -487,12 +487,15 @@ static BOOL download_verified(const char* name, const UPD_FILE* f, BYTE** out) {
     return TRUE;
 }
 
+/* Flushed before returning: the done dialog offers an immediate restart. */
 static BOOL write_all(const char* path, const BYTE* data, DWORD len) {
-    FILE* fp = fopen(path, "wb");
-    BOOL ok;
-    if (fp == NULL) return FALSE;
-    ok = (fwrite(data, 1, len, fp) == len);
-    if (fclose(fp) != 0) ok = FALSE;
+    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD  done = 0;
+    BOOL   ok;
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    ok = WriteFile(h, data, len, &done, NULL) && done == len;
+    if (!FlushFileBuffers(h)) ok = FALSE;
+    if (!CloseHandle(h)) ok = FALSE;
     return ok;
 }
 

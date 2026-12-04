@@ -131,6 +131,18 @@ static DWORD    g_lastStatsTick    = 0;
 static uint32_t g_statsLoopTicks   = 0;
 static uint32_t g_statsPrevSent    = 0;
 static uint32_t g_statsPrevMec     = 0;
+static uint32_t g_statsPrevDrops   = 0;
+static DWORD    g_lastPktTick      = 0;
+/* Encoder setup kept for sbc_set_bitpool (adaptive bitpool) */
+static uint8_t  g_sbcBlocks        = 16u;
+static uint8_t  g_sbcSubbands      = 8u;
+static btstack_sbc_allocation_method_t g_sbcAlloc = SBC_ALLOCATION_METHOD_LOUDNESS;
+static btstack_sbc_channel_mode_t      g_sbcChMode = SBC_CHANNEL_MODE_JOINT_STEREO;
+static uint8_t  g_bitpoolTop       = 35u; /* what was negotiated/chosen at configure */
+static uint8_t  g_bitpoolFloor     = 24u; /* lowest adaptive step (or the sink's min if higher) */
+static DWORD    g_lastDropTick     = 0u;
+static uint8_t  g_linkTuneStep     = 0u; /* 1: send the supervision timeout, 0: done */
+static DWORD    g_lastBitpoolChange = 0u;
 
 /* User controls (thread-safe via volatile / spinlock) */
 static ULONG            g_audioLock       = 0;
@@ -469,6 +481,12 @@ static __inline int16_t float_to_pcm16(float x) {
     return (int16_t)v;
 }
 
+/* Slot where the render driver keeps the frame it is mixing (found by find_mix_frame_slot) */
+static PVOID* volatile g_mixFrameSlot  = NULL;
+static volatile BOOL   g_tvMuteEnabled = TRUE;  /* off if Hdd1:\bt360_notvmute.txt exists (A/B tests) */
+static volatile BOOL   g_tvMuteHold    = FALSE; /* set by the BT worker when no packet left for 1 s */
+static volatile uint32_t g_tvMuteFrames = 0u;
+
 static VOID MecAudioCallback(PVOID pContext) {
     uint32_t i;
     uint32_t wIdx;
@@ -489,6 +507,16 @@ static VOID MecAudioCallback(PVOID pContext) {
     /* Only enqueue PCM when A2DP is actively streaming and user capture is enabled */
     if (g_audioState != BT360_AUDIO_STATE_STREAMING || !g_captureEnabled) {
         return;
+    }
+
+    /* TV mute: MEC clients run before the render loop commits this same frame to HDMI/analog,
+     * so clearing it after our copy silences the TV while the headphones keep the audio. */
+    if (g_tvMuteEnabled && !g_tvMuteHold && g_mixFrameSlot != NULL) {
+        volatile ULONGLONG* f = (volatile ULONGLONG*)(*g_mixFrameSlot);
+        if (f != NULL) {
+            for (i = 0; i < (BT_AUDIO_MEC_FLOATS * sizeof(float)) / sizeof(ULONGLONG); i++) f[i] = 0u;
+            g_tvMuteFrames++;
+        }
     }
 
     wIdx = g_pcmWriteIdx;
@@ -542,6 +570,8 @@ static VOID MecAudioCallback(PVOID pContext) {
     }
 }
 
+/* TV mute is done in MecAudioCallback by clearing the mix frame: HalSetAudioEnable (ord 42) was tried
+ * first and HDMI kept playing (console test 2026-12-03). */
 static VOID mec_start_if_needed(VOID) {
     XAUDIO_MEC_CLIENT_DESC desc;
     NTSTATUS st;
@@ -677,7 +707,10 @@ static VOID fill_pcm_frame(int16_t* dstStereo, uint16_t numFrames) {
 static uint8_t calc_frames_per_packet(VOID) {
     uint16_t maxPayload = g_maxMediaPayload;
     uint16_t frameBytes = g_sbcFrameBytes;
-    uint8_t  n = 7u; /* 7 SBC frames = 896 samples (18.67 ms @ 48 kHz), 1+7*89 = 624 B -> 53.57 pkt/s (< 60 Hz link!) */
+    /* As many SBC frames as fit (header holds 4 bits -> max 15): a weak link is limited in packets/s, not
+     * bytes, so the adaptive bitpool only helps if a smaller frame means fewer packets. At bitpool 37
+     * (87 B) this is 7 frames/53.6 pkt/s as before; at 24 (61 B) 10 frames/37.5 pkt/s. */
+    uint8_t  n = 15u;
     if (maxPayload > BT_AUDIO_MAX_RTP_PAYLOAD) maxPayload = BT_AUDIO_MAX_RTP_PAYLOAD;
     if (frameBytes == 0u) frameBytes = 89u;
     while (n > 1u && (uint16_t)(1u + (uint16_t)n * frameBytes) > maxPayload) {
@@ -737,6 +770,36 @@ static VOID send_a2dp_sbc_packet(VOID) {
 
     g_rtpTimestamp += (uint32_t)numFramesPacked * (uint32_t)g_numAudioFrames;
     g_framesSent++;
+    g_lastPktTick = GetTickCount();
+}
+
+/* Adaptive SBC bitpool: SBC frames carry their own bitpool, so the sink follows a change inside the
+ * negotiated range without AVDTP reconfiguration. Lower it while the radio drops packets, raise it back
+ * once clean (a weak/Wi-Fi-crowded link only moved ~40% of 268 pkts/5s at bitpool 37, 2026-12-03). */
+static VOID sbc_set_bitpool(uint8_t bp) {
+    if (bp == g_bitpool) return;
+    g_bitpool = bp;
+    btstack_sbc_encoder_init(&g_sbcEncoderState, SBC_MODE_STANDARD, (int)g_sbcBlocks, (int)g_sbcSubbands,
+                             g_sbcAlloc, (int)g_sampleRate, (int)g_bitpool, g_sbcChMode);
+    memset(g_sbcPcmIn, 0, sizeof(g_sbcPcmIn));
+    btstack_sbc_encoder_process_data(g_sbcPcmIn); /* prime: sbc_buffer_length() then reports the new frame size */
+    if (btstack_sbc_encoder_sbc_buffer_length() != 0u) g_sbcFrameBytes = btstack_sbc_encoder_sbc_buffer_length();
+    /* no log line here: hundreds of changes per session filled the log ring; AUDIO STATS shows bp= */
+}
+
+/* PipeWire's rule (a2dp-codec-sbc.c): -2 per drop at most every 0.5 s, +1 after a clean stretch.
+ * Called every pacing tick; dropped = this tick trimmed the ring. */
+static VOID sbc_adapt_bitpool(BOOL dropped, DWORD now) {
+    if (dropped) {
+        g_lastDropTick = now;
+        if (now - g_lastBitpoolChange >= 500u && g_bitpool > g_bitpoolFloor) {
+            g_lastBitpoolChange = now;
+            sbc_set_bitpool((g_bitpool >= g_bitpoolFloor + 2u) ? (uint8_t)(g_bitpool - 2u) : g_bitpoolFloor);
+        }
+    } else if (g_bitpool < g_bitpoolTop && now - g_lastDropTick >= 2000u && now - g_lastBitpoolChange >= 2000u) {
+        g_lastBitpoolChange = now;
+        sbc_set_bitpool((uint8_t)(g_bitpool + 1u));
+    }
 }
 
 static btstack_sbc_channel_mode_t map_sbc_channel_mode(uint8_t avdtpChMode) {
@@ -850,6 +913,14 @@ static void a2dp_source_packet_handler(uint8_t packet_type, uint16_t channel, ui
 
             g_sampleRate = (srate == 44100u || srate == 48000u) ? srate : 48000u;
             g_bitpool    = chosenBp;
+            g_sbcBlocks    = blocks;
+            g_sbcSubbands  = subbands;
+            g_sbcAlloc     = sbcAlloc;
+            g_sbcChMode    = map_sbc_channel_mode(chMode);
+            g_bitpoolTop   = chosenBp;
+            g_bitpoolFloor = (minBp > 18u) ? minBp : 18u; /* 18 = 14 frames/packet: half the airtime of 37, for range */
+            if (g_bitpoolFloor > chosenBp) g_bitpoolFloor = chosenBp;
+            g_lastDropTick = g_lastBitpoolChange = GetTickCount();
 
             btstack_sbc_encoder_init(
                 &g_sbcEncoderState,
@@ -911,6 +982,7 @@ static void a2dp_source_packet_handler(uint8_t packet_type, uint16_t channel, ui
             g_resamplePos      = 0;
             g_tickRequest      = 0u; /* no stale volume tick when a stream (re)starts */
             mec_start_if_needed();
+            g_linkTuneStep     = 1u; /* range tuning of this ACL, sent from the tick when HCI is free */
             BtLog_Printf("AUDIO A2DP: Streaming SBC ACTIVO (%uHz, bitpool=%u, frame=%u B)!",
                          (unsigned)g_sampleRate, (unsigned)g_bitpool, (unsigned)g_sbcFrameBytes);
             BtLang_Notify(BL_DEV_CONNECTED,
@@ -953,7 +1025,10 @@ static void a2dp_source_packet_handler(uint8_t packet_type, uint16_t channel, ui
             if (wasActive && !g_pendingSwitch) {
                 const char* devName = (g_remoteName[0] != '\0') ? g_remoteName : BtLang_Str(BL_AUDIO_DEFAULT_NAME);
                 BtLog_Printf("AUDIO A2DP: Dispositivo de audio desconectado ('%s').", devName);
+                BtLog_FlushToDisk(); /* a console froze right after this line once (TV mute test): pin the trail */
                 BtLang_Notify(BL_DEV_DISCONNECTED, devName);
+                BtLog_Printf("AUDIO A2DP: Aviso de desconexion enviado.");
+                BtLog_FlushToDisk();
             }
             g_remoteName[0] = '\0';
             if (g_pendingSwitch) {
@@ -1139,6 +1214,43 @@ static void avrcp_target_event_handler(uint8_t packet_type, uint16_t channel, ui
     }
 }
 
+/* Finds the slot where the render driver keeps the frame it is mixing, by decoding the kernel's own code
+ * (layout read from a 17559 kernel dump, 2026-12-03). Every instruction is checked, so another kernel
+ * layout just leaves the TV mute off instead of writing to a wrong address:
+ *   ord 802: lis r11,G@h / mr / addi r11,r11,G@l / mr / addis r11,r11,1 / addi r3,r11,X / b Capture
+ *   Capture+0x74: bl GetFrame   (Capture gets G in r3, like every caller)
+ *   GetFrame: addis r3,r3,A / addi r3,r3,B / b Acquire   -> obj = G + (A<<16) + B
+ *   Acquire: ... stw r3,0x30(r31)                        -> slot = obj + 0x30 */
+static ULONG branch_target(ULONG at, ULONG insn) {
+    LONG li = (LONG)(insn & 0x03FFFFFCu);
+    if (li & 0x02000000) li |= (LONG)0xFC000000;
+    return at + (ULONG)li;
+}
+
+static PVOID* find_mix_frame_slot(ULONG cap802) {
+    const ULONG* w = (const ULONG*)(uintptr_t)cap802;
+    ULONG g, capture, getFrame, acquire, obj, i;
+    const ULONG* f;
+    const ULONG* a;
+
+    if ((w[0] & 0xFFFF0000u) != 0x3D600000u || (w[2] & 0xFFFF0000u) != 0x396B0000u ||
+        (w[6] & 0xFC000003u) != 0x48000000u) return NULL;
+    g       = ((w[0] & 0xFFFFu) << 16) + (ULONG)(LONG)(SHORT)(w[2] & 0xFFFFu);
+    capture = branch_target(cap802 + 24u, w[6]);
+    if ((*(const ULONG*)(uintptr_t)(capture + 0x74u) & 0xFC000003u) != 0x48000001u) return NULL;
+    getFrame = branch_target(capture + 0x74u, *(const ULONG*)(uintptr_t)(capture + 0x74u));
+    f = (const ULONG*)(uintptr_t)getFrame;
+    if ((f[0] & 0xFFFF0000u) != 0x3C630000u || (f[1] & 0xFFFF0000u) != 0x38630000u ||
+        (f[2] & 0xFC000003u) != 0x48000000u) return NULL;
+    obj     = g + ((f[0] & 0xFFFFu) << 16) + (ULONG)(LONG)(SHORT)(f[1] & 0xFFFFu);
+    acquire = branch_target(getFrame + 8u, f[2]);
+    a = (const ULONG*)(uintptr_t)acquire;
+    for (i = 0; i < 12u; i++) {
+        if (a[i] == 0x907F0030u) return (PVOID*)(uintptr_t)(obj + 0x30u); /* stw r3,0x30(r31) */
+    }
+    return NULL;
+}
+
 /* --- Public API --- */
 VOID BtAudio_Init(VOID) {
     HANDLE hKrnl = NULL;
@@ -1160,6 +1272,10 @@ VOID BtAudio_Init(VOID) {
         XexGetProcedureAddress(hKrnl, 800u, (PVOID*)&g_fnMecRegister);
         XexGetProcedureAddress(hKrnl, 801u, (PVOID*)&g_fnMecUnregister);
         XexGetProcedureAddress(hKrnl, 802u, (PVOID*)&g_fnMecCapture);
+        g_mixFrameSlot = (g_fnMecCapture != NULL) ? find_mix_frame_slot((ULONG)(uintptr_t)g_fnMecCapture) : NULL;
+        g_tvMuteEnabled = !BtFile_Exists("\\Device\\Harddisk0\\Partition1\\bt360_notvmute.txt");
+        if (!g_tvMuteEnabled) BtLog_Printf("AUDIO TV: silencio de TV apagado por Hdd1:\\bt360_notvmute.txt.");
+        BtLog_Printf("AUDIO TV: frame de mezcla %s (slot=%p).", g_mixFrameSlot ? "encontrado, silencio de TV disponible" : "NO encontrado, silencio de TV desactivado", (PVOID)g_mixFrameSlot);
         BtLog_Printf("AUDIO MEC: xboxkrnl exports -> Reg(800)=%p Unreg(801)=%p Cap(802)=%p",
                      (PVOID)(uintptr_t)g_fnMecRegister,
                      (PVOID)(uintptr_t)g_fnMecUnregister,
@@ -1339,6 +1455,15 @@ VOID BtAudio_TickPassive(VOID) {
         return;
     }
 
+    /* Range tuning for the headphone link only (pads keep the global 2 s timeout): a 5 s supervision
+     * timeout, so walking through a weak spot fades instead of disconnecting. (Forcing 2 Mbps EDR was
+     * tried and is a no-op: the CSR dongle has no 3 Mbps, BTstack already sends 0xEE1C.) */
+    if (g_linkTuneStep != 0u && g_audioConHandle != HCI_CON_HANDLE_INVALID && hci_can_send_command_packet_now()) {
+        hci_send_cmd(&hci_write_link_supervision_timeout, g_audioConHandle, 0x1F40u); /* 8000 x 0.625 ms */
+        g_linkTuneStep = 0u;
+        BtLog_Printf("AUDIO A2DP: enlace ajustado para alcance (supervision 5 s).");
+    }
+
     /* Detect XAudio title-switch reset: if MEC is active but 0 callbacks arrived in 800 ms,
      * the previous title's XAudio context was torn down -> re-register cleanly in new title! */
     if (g_mecActive && (now - g_lastMecCheckTick) >= 800u) {
@@ -1395,21 +1520,35 @@ VOID BtAudio_TickPassive(VOID) {
             g_pcmReadIdx = wIdx - BT_AUDIO_TRIM_TARGET;
             avail = BT_AUDIO_TRIM_TARGET;
             g_audioDrops++;
+            sbc_adapt_bitpool(TRUE, now);
+        } else {
+            sbc_adapt_bitpool(FALSE, now);
         }
+        /* TV plays again only on a real stall (no packet for 1 s); a few drops keep the TV muted
+         * (unmuting on every trim brought the doubled audio back on a weak link, console test 2026-12-03) */
+        g_tvMuteHold = (now - g_lastPktTick > 1000u) ? TRUE : FALSE;
 
         /* Lightweight 5-second streaming telemetry (helps verify 0 drops, 0 underruns, exact rate) */
         g_statsLoopTicks++;
         if (g_lastStatsTick == 0u) {
-            g_lastStatsTick = now;
-            g_statsPrevSent = g_framesSent;
-            g_statsPrevMec  = g_mecCallbacks;
+            g_lastStatsTick  = now;
+            g_statsPrevSent  = g_framesSent;
+            g_statsPrevMec   = g_mecCallbacks;
+            g_statsPrevDrops = g_audioDrops;
         } else if ((now - g_lastStatsTick) >= 5000u) {
             uint32_t dSent = g_framesSent - g_statsPrevSent;
             uint32_t dMec  = g_mecCallbacks - g_statsPrevMec;
-            BtLog_Printf("AUDIO STATS (5s): pkts=%u mec=%u avail=%u drops=%u under=%u fpp=%u loops=%u",
-                         (unsigned)dSent, (unsigned)dMec, (unsigned)avail,
+            /* need = packets that carry 5 s of audio at the current frames/packet (268 at 7, 208 at 9) */
+            BtLog_Printf("AUDIO STATS (5s): pkts=%u need=%u bp=%u mec=%u avail=%u drops=%u under=%u fpp=%u loops=%u tvmute=%u",
+                         (unsigned)dSent,
+                         (unsigned)(((uint32_t)g_sampleRate * 5u) /
+                                    ((uint32_t)(g_numAudioFrames ? g_numAudioFrames : 128u) * calc_frames_per_packet())),
+                         (unsigned)g_bitpool, (unsigned)dMec, (unsigned)avail,
                          (unsigned)g_audioDrops, (unsigned)g_audioUnderruns,
-                         (unsigned)calc_frames_per_packet(), (unsigned)g_statsLoopTicks);
+                         (unsigned)calc_frames_per_packet(), (unsigned)g_statsLoopTicks,
+                         (unsigned)g_tvMuteFrames);
+            g_tvMuteFrames = 0u;
+            g_statsPrevDrops = g_audioDrops;
             g_lastStatsTick  = now;
             g_statsPrevSent  = g_framesSent;
             g_statsPrevMec   = g_mecCallbacks;

@@ -11,5 +11,7 @@
 VOID BtLog_Init(VOID);
 VOID BtLog_Printf(const char* fmt, ...);
 VOID BtLog_FlushToDisk(VOID);
+/* TRUE if an NT path such as \Device\Harddisk0\Partition1\x.txt exists (PASSIVE_LEVEL only) */
+BOOL BtFile_Exists(const char* ntPath);
 
 #endif /* BT360_LOG_H */

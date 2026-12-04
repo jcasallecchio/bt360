@@ -398,7 +398,13 @@ BOOL BtXInput_Init(VOID) {
         return FALSE;
     }
 
-    apply_usbd_sec_patch(hKrnl);
+    /* A/B switch: an original 360 pad's ring sometimes kept blinking after a reconnect (2026-12-03);
+     * the patch fakes USB auth, which that pad also goes through. */
+    if (BtFile_Exists("\\Device\\Harddisk0\\Partition1\\bt360_nousbdsec.txt")) {
+        BtLog_Printf("USBDSEC: parche omitido por Hdd1:\\bt360_nousbdsec.txt (mandos USB de terceros desactivados).");
+    } else {
+        apply_usbd_sec_patch(hKrnl);
+    }
 
     XexGetProcedureAddress(hKrnl, 486u, &pReadState);
     XexGetProcedureAddress(hXam,  401u, (PVOID*)&g_fnXamInputGetState);

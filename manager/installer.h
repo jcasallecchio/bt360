@@ -16,5 +16,6 @@ typedef enum _INST_RESULT {
 BOOL        Inst_PluginBundled(VOID);
 BOOL        Inst_LaunchIniExists(VOID);
 INST_RESULT Inst_Install(int* outDisabled); /* outDisabled: UsbdSecPatch/hiddriver360 lines turned off */
+VOID        Inst_Reboot(VOID);              /* full console restart (files written by Inst_Install are already flushed) */
 
 #endif /* BLUE360_INSTALLER_H */

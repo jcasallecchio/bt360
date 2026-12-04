@@ -199,7 +199,8 @@
     X(S_OPT_QUIT,         "Salir al menú principal", "Return to dashboard", "Voltar ao menu principal") \
     X(S_OPT_LOG,          "Copiar registro de errores a USB", "Copy error log to USB", "Copiar registro de erros para USB") \
     X(S_OPT_LOG_DESC,     "Conecta una memoria USB y pulsa A. Se guarda\ncomo blue360_registro.txt. Súbelo en\ngithub.com/sebastian09781/bt360 > Issues\ny cuenta qué pasó, para que podamos corregirlo.", "Plug in a USB drive and press A. It is saved\nas blue360_registro.txt. Upload it at\ngithub.com/sebastian09781/bt360 > Issues\nand tell us what happened so we can fix it.", "Conecte um pendrive e pressione A. Ele é salvo\ncomo blue360_registro.txt. Envie em\ngithub.com/sebastian09781/bt360 > Issues\ne conte o que aconteceu para podermos corrigir.") \
-    X(S_T_LOG_OK,         "Registro copiado a la memoria USB", "Log copied to the USB drive", "Registro copiado para o pendrive") \
+    X(S_T_LOG_SAVING,     "Guardando registro en USB", "Saving log to USB", "Salvando registro no pendrive") \
+    X(S_T_LOG_OK,        "Registro copiado a la memoria USB", "Log copied to the USB drive", "Registro copiado para o pendrive") \
     X(S_UPD_TITLE_FMT,    "Hay una nueva versión: Blue360 v%s", "A new version is available: Blue360 v%s", "Nova versão disponível: Blue360 v%s") \
     X(S_UPD_UPDATE,       "Actualizar", "Update", "Atualizar") \
     X(S_UPD_LATER,        "Ahora no", "Not now", "Agora não") \
@@ -215,6 +216,7 @@
     X(S_UPD_LATEST,       "Ya tienes la última versión.", "You have the latest version.", "Você já tem a versão mais recente.") \
     X(S_UPD_NOCONN,       "No se pudo conectar con GitHub:", "Could not reach GitHub:", "Não foi possível conectar ao GitHub:") \
     X(S_UPD_OK,          "Aceptar", "OK", "OK") \
+    X(S_RESTART_NOW,     "Reiniciar ahora", "Restart now", "Reiniciar agora") \
     X(S_INST_TITLE,      "Blue360 todavía no está instalado", "Blue360 is not installed yet", "O Blue360 ainda não está instalado") \
     X(S_INST_BODY,       "Puedo copiar el plugin al disco duro y agregarlo\na launch.ini por ti. Tu launch.ini actual se\nguarda como launch.ini.bak.", "I can copy the plugin to the hard drive and add\nit to launch.ini for you. Your current launch.ini\nis saved as launch.ini.bak.", "Posso copiar o plugin para o disco rígido e\nadicioná-lo ao launch.ini. Seu launch.ini atual\nfica salvo como launch.ini.bak.") \
     X(S_INST_DO,         "Instalar", "Install", "Instalar") \
@@ -230,7 +232,7 @@
     X(S_OPT_LANG_DESC,    "Elige el idioma de este menú y de los avisos\nde la consola. En Automático se usa el\nidioma configurado en tu Xbox 360.", "Choose the language for this menu and the\nconsole notifications. Automatic uses the\nlanguage set on your Xbox 360.", "Escolha o idioma deste menu e dos avisos\ndo console. No Automático, é usado o\nidioma configurado no seu Xbox 360.") \
     X(S_OPT_SC_INTRO,     "Funcionan dentro de cualquier juego:", "They work inside any game:", "Funcionam em qualquer jogo:") \
     X(S_OPT_SC_BODY,      "• Palanca derecha arriba o abajo:\n  subir o bajar el volumen de los audífonos\n\n• Presionar la palanca derecha:\n  silenciar o reactivar el sonido\n\n• LB + RB + BACK (2 segundos):\n  buscar dispositivos nuevos", "• Right stick up or down:\n  turn the headset volume up or down\n\n• Press the right stick:\n  mute or unmute the sound\n\n• LB + RB + BACK (2 seconds):\n  search for new devices", "• Alavanca direita para cima ou para baixo:\n  aumentar ou diminuir o volume do fone\n\n• Pressionar a alavanca direita:\n  silenciar ou reativar o som\n\n• LB + RB + BACK (2 segundos):\n  procurar novos dispositivos") \
-    X(S_ABOUT_LINE,       "Blue360 v3.2.3 para Xbox 360", "Blue360 v3.2.3 for Xbox 360", "Blue360 v3.2.3 para Xbox 360") \
+    X(S_ABOUT_LINE,       "Blue360 v3.2.4 para Xbox 360", "Blue360 v3.2.4 for Xbox 360", "Blue360 v3.2.4 para Xbox 360") \
     X(S_ABOUT_BY,         "Basado en BT360 de Tupapa2712\n(github.com/Tupapa2712/bt360).\nVersión adaptada por\nJuan Sebastian Rodríguez Casas\n(github.com/sebastian09781).", "Based on BT360 by Tupapa2712\n(github.com/Tupapa2712/bt360).\nAdapted version by\nJuan Sebastian Rodríguez Casas\n(github.com/sebastian09781).", "Baseado no BT360 de Tupapa2712\n(github.com/Tupapa2712/bt360).\nVersão adaptada por\nJuan Sebastian Rodríguez Casas\n(github.com/sebastian09781).") \
     X(S_QR_HINT,          "Escanea el código QR para ver\nel proyecto en GitHub.", "Scan the QR code to see the\nproject on GitHub.", "Escaneie o código QR para ver\no projeto no GitHub.") \
     X(S_ABOUT_ADAPTER_FMT,"Adaptador: %s  •  Guardados: %lu", "Adapter: %s  •  Saved: %lu", "Adaptador: %s  •  Salvos: %lu") \
